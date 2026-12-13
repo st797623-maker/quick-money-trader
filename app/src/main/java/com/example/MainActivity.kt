@@ -74,17 +74,22 @@ private const val TRADER_WIN_PROBABILITY = 0.30
 private const val DEFAULT_PAYOUT_MARGIN_PCT = 82
 
 enum class ChartMode(val label: String) {
-    LINE("Line"),
     CANDLE("Candle"),
+    LINE("Line"),
     AREA("Area")
 }
 
-enum class CandleTimeframe(val label: String, val candleDurationMs: Long) {
-    S5("5s", 5_000L),
-    S10("10s", 10_000L),
-    M1("1m", 15_000L),
-    M5("5m", 25_000L),
-    H1("1h", 40_000L)
+enum class CandleTimeframe(
+    val label: String,
+    val candleDurationMs: Long,
+    val stepScale: Double
+) {
+    S5("5s", 5_000L, 0.90),
+    S10("10s", 10_000L, 1.10),
+    S30("30s", 15_000L, 1.30),
+    M1("1m", 20_000L, 1.50),
+    M5("5m", 30_000L, 1.85),
+    H1("1h", 45_000L, 2.30)
 }
 
 enum class DrawingTool(val label: String, val icon: String) {
@@ -269,30 +274,27 @@ fun WelcomeSplashScreen(onSkip: () -> Unit) {
 private fun generateCandles(
     pairLabel: String,
     basePrice: Double,
-    stepScale: Double,
-    intervalMs: Long
+    timeframe: CandleTimeframe
 ): List<CandleBar> {
     val isSbi = pairLabel.startsWith("SBI")
-    val rng = Random(pairLabel.hashCode().toLong())
+    val rng = Random(System.nanoTime() xor (pairLabel.hashCode().toLong() + timeframe.ordinal * 31L))
     val list = mutableListOf<CandleBar>()
     var open = basePrice
     val now = System.currentTimeMillis()
     val count = 28
+    var trend = if (isSbi) 0.22 else 0.05
 
     for (i in 0 until count) {
-        val baseVol = if (isSbi) 0.46 else if (basePrice < 10) 0.0009 else 0.22
-        val vol = baseVol * stepScale
-        val waveBias = if (isSbi) {
-            sin(i * 0.48) * (vol * 0.55)
-        } else {
-            sin(i * 0.25 + (pairLabel.length % 5)) * (vol * 0.22)
+        if (i % 5 == 0) {
+            trend = rng.nextDouble(-0.45, 0.45) * (if (isSbi) 1.5 else 0.7)
         }
-        val close = max(0.01, open + rng.nextDouble(-vol, vol) + waveBias)
-        val upperWickFactor = if (isSbi && i % 2 == 0) 0.85 else 0.55
-        val lowerWickFactor = if (isSbi && i % 2 == 1) 0.85 else 0.55
-        val high = max(open, close) + rng.nextDouble(0.0, vol * upperWickFactor)
-        val low = max(0.01, min(open, close) - rng.nextDouble(0.0, vol * lowerWickFactor))
-        val ts = now - (count - i) * intervalMs
+        val baseVol = if (isSbi) 0.72 else if (basePrice < 10) 0.0009 else 0.24
+        val vol = baseVol * timeframe.stepScale
+        val move = rng.nextDouble(-vol, vol) + trend * vol
+        val close = max(0.01, open + move)
+        val high = max(open, close) + rng.nextDouble(0.05, 0.95) * vol
+        val low = max(0.01, min(open, close) - rng.nextDouble(0.05, 0.95) * vol)
+        val ts = now - (count - i) * timeframe.candleDurationMs
         list.add(CandleBar(open = open, high = high, low = low, close = close, timestampMs = ts))
         open = close
     }
@@ -377,29 +379,27 @@ fun QuotexTerminalScreen() {
     var showLiveMonitorPopup by remember { mutableStateOf(false) }
 
     val candles = remember(selectedPairIdx, selectedTimeframe) {
-        val scale = when (selectedTimeframe) {
-            CandleTimeframe.S5 -> 1.0
-            CandleTimeframe.S10 -> 1.2
-            CandleTimeframe.M1 -> 1.45
-            CandleTimeframe.M5 -> 1.8
-            CandleTimeframe.H1 -> 2.2
-        }
         mutableStateListOf<CandleBar>().apply {
-            addAll(generateCandles(pairName, initialPrice, scale, selectedTimeframe.candleDurationMs))
+            addAll(generateCandles(pairName, initialPrice, selectedTimeframe))
         }
     }
 
-    var targetPrice by remember(selectedPairIdx) { mutableDoubleStateOf(initialPrice) }
-    var smoothPrice by remember(selectedPairIdx) { mutableDoubleStateOf(initialPrice) }
+    val startingPrice = remember(selectedPairIdx, selectedTimeframe) {
+        candles.lastOrNull()?.close ?: initialPrice
+    }
 
-    val priceSeries = remember(selectedPairIdx) {
-        val rng = Random(pairName.hashCode().toLong() + 7L)
+    var targetPrice by remember(selectedPairIdx, selectedTimeframe) { mutableDoubleStateOf(startingPrice) }
+    var smoothPrice by remember(selectedPairIdx, selectedTimeframe) { mutableDoubleStateOf(startingPrice) }
+
+    val priceSeries = remember(selectedPairIdx, selectedTimeframe) {
+        val rng = Random(System.nanoTime() xor (selectedPairIdx * 97L + selectedTimeframe.ordinal * 17L))
         mutableStateListOf<Double>().apply {
-            var p = initialPrice
+            var p = startingPrice
             repeat(36) { idx ->
-                val step = if (isSbiSelected) 0.24 else if (initialPrice < 10) 0.00025 else 0.08
-                val rhythm = if (isSbiSelected) sin(idx * 0.38) * (step * 0.45) else 0.0
-                p = max(0.01, p + rng.nextDouble(-step, step) + rhythm)
+                val step = (if (isSbiSelected) 0.34 else if (initialPrice < 10) 0.00028 else 0.09) *
+                    selectedTimeframe.stepScale
+                val wave = if (isSbiSelected) sin(idx * 0.55) * (step * 0.6) else 0.0
+                p = max(0.01, p + rng.nextDouble(-step, step) + wave)
                 add(p)
             }
         }
@@ -420,47 +420,60 @@ fun QuotexTerminalScreen() {
 
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
-    LaunchedEffect(selectedPairIdx) {
-        val lerpFactor = if (isSbiSelected) 0.24 else 0.18
+    // Continuous smooth frame interpolation without blocking chart ticks
+    LaunchedEffect(selectedPairIdx, selectedTimeframe) {
+        val lerpFactor = if (isSbiSelected) 0.34f else 0.24f
         while (true) {
             withFrameNanos {
                 val diff = targetPrice - smoothPrice
-                smoothPrice += diff * lerpFactor
+                val nextSmooth = smoothPrice + diff * lerpFactor
+                smoothPrice = nextSmooth
                 if (priceSeries.isNotEmpty()) {
-                    priceSeries[priceSeries.lastIndex] = smoothPrice
+                    priceSeries[priceSeries.lastIndex] = nextSmooth
                 }
                 if (candles.isNotEmpty()) {
                     val last = candles.last()
                     candles[candles.lastIndex] = last.copy(
-                        high = max(last.high, smoothPrice),
-                        low = min(last.low, smoothPrice),
-                        close = smoothPrice
+                        high = max(last.high, nextSmooth),
+                        low = min(last.low, nextSmooth),
+                        close = nextSmooth
                     )
                 }
             }
         }
     }
 
+    // Dedicated continuous market price & candle generator (never paused by trade timers)
     LaunchedEffect(selectedPairIdx, selectedTimeframe) {
         var candleStartMs = System.currentTimeMillis()
-        var secAccumulatorMs = 0L
-        var driftVelocity = 0.0
+        var driftVelocity = if (isSbiSelected) 0.16 else 0.03
+        var regimeBias = if (isSbiSelected) 0.24 else 0.04
         var tickStep = 0
 
         while (true) {
-            val tickMs = 120L
-            delay(tickMs)
-            secAccumulatorMs += tickMs
+            delay(100L)
             tickStep++
 
-            val unitMove = if (isSbiSelected) 0.14 else if (initialPrice < 10) 0.00012 else 0.045
-            val wavePulse = if (isSbiSelected) sin(tickStep * 0.22) * (unitMove * 0.35) else 0.0
-            val accel = Random.nextDouble(-unitMove * 0.45, unitMove * 0.45) + wavePulse
-            driftVelocity = (driftVelocity * 0.75 + accel).coerceIn(-unitMove * 1.5, unitMove * 1.5)
-            targetPrice = max(0.01, targetPrice + driftVelocity)
+            if (tickStep % (if (isSbiSelected) 18 else 28) == 0) {
+                regimeBias = Random.nextDouble(-0.55, 0.55) * (if (isSbiSelected) 1.4 else 0.75)
+            }
 
-            if (secAccumulatorMs % 240L == 0L) {
-                priceSeries.add(smoothPrice)
+            val unitMove = (if (isSbiSelected) 0.24 else if (initialPrice < 10) 0.00018 else 0.065) *
+                selectedTimeframe.stepScale
+            val impulse = if (tickStep % 11 == 0 && isSbiSelected) {
+                Random.nextDouble(-unitMove * 2.2, unitMove * 2.2)
+            } else {
+                0.0
+            }
+            val wave = if (isSbiSelected) sin(tickStep * 0.29) * (unitMove * 0.45) else 0.0
+            val rawDelta = Random.nextDouble(-unitMove, unitMove) + (regimeBias * unitMove * 0.65) + wave + impulse
+
+            driftVelocity = (driftVelocity * 0.84 + rawDelta).coerceIn(-unitMove * 2.6, unitMove * 2.6)
+            val updatedTarget = max(0.01, targetPrice + driftVelocity)
+            targetPrice = updatedTarget
+
+            if (tickStep % 2 == 0) {
+                priceSeries.add(updatedTarget)
                 if (priceSeries.size > 64) priceSeries.removeAt(0)
             }
 
@@ -470,67 +483,68 @@ fun QuotexTerminalScreen() {
                 val prevClose = candles.last().close
                 val nextBar = CandleBar(
                     open = prevClose,
-                    high = max(prevClose, smoothPrice),
-                    low = min(prevClose, smoothPrice),
-                    close = smoothPrice,
+                    high = max(prevClose, updatedTarget),
+                    low = min(prevClose, updatedTarget),
+                    close = updatedTarget,
                     timestampMs = nowMs
                 )
                 candles.add(nextBar)
                 if (candles.size > 34) candles.removeAt(0)
             }
+        }
+    }
 
-            if (secAccumulatorMs >= 1000L) {
-                secAccumulatorMs -= 1000L
-                val evalPrice = targetPrice
+    // Separate 1-second trade settlement loop so chart stream never stutters
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000L)
+            val evalPrice = targetPrice
 
-                val triggeredPending = pendingOrders.filter { po ->
-                    po.pair == pairName && (
-                        (po.direction == "BUY" && evalPrice >= po.targetPrice) ||
-                        (po.direction == "SELL" && evalPrice <= po.targetPrice)
-                    )
-                }
-                triggeredPending.forEach { po ->
-                    pendingOrders.remove(po)
-                    activeTrades.add(
-                        TradeItem(
-                            id = po.id,
-                            pair = po.pair,
-                            direction = po.direction,
-                            amount = po.amount,
-                            payoutPct = payoutPct,
-                            entryPrice = evalPrice,
-                            remainingSec = min(po.durationSec, 20),
-                            timeLabel = timeFmt.format(Date())
-                        )
-                    )
-                }
-
-                val toClose = mutableListOf<TradeItem>()
-                for (i in activeTrades.indices) {
-                    val tr = activeTrades[i]
-                    if (tr.remainingSec <= 1) {
-                        val won = Random.nextDouble() < TRADER_WIN_PROBABILITY
-                        val totalReturn = if (won) tr.amount * (1.0 + tr.payoutPct / 100.0) else 0.0
-                        if (won) updateBalance(totalReturn)
-                        val finished = tr.copy(
-                            remainingSec = 0,
-                            isWon = won,
-                            returnAmount = totalReturn,
-                            timeLabel = timeFmt.format(Date())
-                        )
-                        toClose.add(tr)
-                        closedTrades.add(0, finished)
-                        lastResultBanner = if (won) {
-                            String.format(Locale.US, "%s WIN +$%.2f", tr.direction, totalReturn)
-                        } else {
-                            String.format(Locale.US, "%s LOSS $0.00", tr.direction)
-                        }
-                    } else {
-                        activeTrades[i] = tr.copy(remainingSec = tr.remainingSec - 1)
-                    }
-                }
-                activeTrades.removeAll(toClose)
+            val triggeredPending = pendingOrders.filter { po ->
+                (po.direction == "BUY" && evalPrice >= po.targetPrice) ||
+                    (po.direction == "SELL" && evalPrice <= po.targetPrice)
             }
+            triggeredPending.forEach { po ->
+                pendingOrders.remove(po)
+                activeTrades.add(
+                    TradeItem(
+                        id = po.id,
+                        pair = po.pair,
+                        direction = po.direction,
+                        amount = po.amount,
+                        payoutPct = DEFAULT_PAYOUT_MARGIN_PCT,
+                        entryPrice = evalPrice,
+                        remainingSec = min(po.durationSec, 20),
+                        timeLabel = timeFmt.format(Date())
+                    )
+                )
+            }
+
+            val toClose = mutableListOf<TradeItem>()
+            for (i in activeTrades.indices) {
+                val tr = activeTrades[i]
+                if (tr.remainingSec <= 1) {
+                    val won = Random.nextDouble() < TRADER_WIN_PROBABILITY
+                    val totalReturn = if (won) tr.amount * (1.0 + tr.payoutPct / 100.0) else 0.0
+                    if (won) updateBalance(totalReturn)
+                    val finished = tr.copy(
+                        remainingSec = 0,
+                        isWon = won,
+                        returnAmount = totalReturn,
+                        timeLabel = timeFmt.format(Date())
+                    )
+                    toClose.add(tr)
+                    closedTrades.add(0, finished)
+                    lastResultBanner = if (won) {
+                        String.format(Locale.US, "%s WIN +$%.2f", tr.direction, totalReturn)
+                    } else {
+                        String.format(Locale.US, "%s LOSS $0.00", tr.direction)
+                    }
+                } else {
+                    activeTrades[i] = tr.copy(remainingSec = tr.remainingSec - 1)
+                }
+            }
+            activeTrades.removeAll(toClose)
         }
     }
 
@@ -648,7 +662,7 @@ fun QuotexTerminalScreen() {
                         initialPrice = initialPrice
                     )
 
-                    // Top-left 3 Corner Buttons (Indicator, Drawing, Chart Timing) with vertical dropdown below
+                    // Top-left 3 Corner Buttons (Chart Mode/Ind, Drawing, Chart Timing) with vertical dropdown below
                     Column(
                         modifier = Modifier
                             .align(Alignment.TopStart)
@@ -661,7 +675,7 @@ fun QuotexTerminalScreen() {
                         ) {
                             CornerActionButton(
                                 icon = "📊",
-                                label = "Ind",
+                                label = chartMode.label,
                                 isOpen = activeDropdown == CornerDropdown.INDICATORS,
                                 onClick = {
                                     activeDropdown = if (activeDropdown == CornerDropdown.INDICATORS) {
@@ -697,7 +711,7 @@ fun QuotexTerminalScreen() {
                             )
                         }
 
-                        // 1. Indicators & Chart Mode Vertical List
+                        // 1. Chart Mode (Candle / Line / Area) & Indicators Vertical List
                         AnimatedVisibility(
                             visible = activeDropdown == CornerDropdown.INDICATORS,
                             enter = fadeIn() + expandVertically(),
@@ -713,23 +727,10 @@ fun QuotexTerminalScreen() {
                                     .padding(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                VerticalOptionRow(
-                                    icon = "🐊",
-                                    title = "Alligator",
-                                    selected = showAlligator,
-                                    onClick = { showAlligator = !showAlligator }
-                                )
-                                VerticalOptionRow(
-                                    icon = "📉",
-                                    title = "RSI 14",
-                                    selected = showRsi,
-                                    onClick = { showRsi = !showRsi }
-                                )
-                                HorizontalDivider(color = QxBorder, thickness = 1.dp)
                                 ChartMode.entries.forEach { mode ->
                                     val icon = when (mode) {
-                                        ChartMode.LINE -> "📈"
                                         ChartMode.CANDLE -> "🕯️"
+                                        ChartMode.LINE -> "📈"
                                         ChartMode.AREA -> "🌊"
                                     }
                                     VerticalOptionRow(
@@ -742,6 +743,19 @@ fun QuotexTerminalScreen() {
                                         }
                                     )
                                 }
+                                HorizontalDivider(color = QxBorder, thickness = 1.dp)
+                                VerticalOptionRow(
+                                    icon = "🐊",
+                                    title = "Alligator",
+                                    selected = showAlligator,
+                                    onClick = { showAlligator = !showAlligator }
+                                )
+                                VerticalOptionRow(
+                                    icon = "📉",
+                                    title = "RSI 14",
+                                    selected = showRsi,
+                                    onClick = { showRsi = !showRsi }
+                                )
                             }
                         }
 
@@ -775,7 +789,7 @@ fun QuotexTerminalScreen() {
                             }
                         }
 
-                        // 3. Chart Timing Vertical List
+                        // 3. Chart Timing Vertical List (5s, 10s, 30s, 1m, 5m, 1h)
                         AnimatedVisibility(
                             visible = activeDropdown == CornerDropdown.TIMING,
                             enter = fadeIn() + expandVertically(),
@@ -798,7 +812,6 @@ fun QuotexTerminalScreen() {
                                         selected = selectedTimeframe == tf,
                                         onClick = {
                                             selectedTimeframe = tf
-                                            chartMode = ChartMode.CANDLE
                                             activeDropdown = CornerDropdown.NONE
                                         }
                                     )
@@ -1249,7 +1262,6 @@ fun QuotexTerminalScreen() {
                         )
                     }
 
-                    // Small 82% margin indicator right above Buy / Sell (Call / Put) buttons
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1861,12 +1873,12 @@ fun QuotexChartCanvas(
 
     val animatedMin by animateFloatAsState(
         targetValue = rawMin.toFloat(),
-        animationSpec = tween(durationMillis = 320),
+        animationSpec = tween(durationMillis = 220),
         label = "chartMinScale"
     )
     val animatedMax by animateFloatAsState(
         targetValue = rawMax.toFloat(),
-        animationSpec = tween(durationMillis = 320),
+        animationSpec = tween(durationMillis = 220),
         label = "chartMaxScale"
     )
 
