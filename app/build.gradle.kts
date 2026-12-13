@@ -62,10 +62,6 @@ secrets {
     ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
 }
 
-googleServices {
-    missingGoogleServicesStrategy = com.google.gms.googleservices.MissingGoogleServicesStrategy.WARN
-}
-
 dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(platform(libs.firebase.bom))
