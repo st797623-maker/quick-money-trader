@@ -268,6 +268,15 @@ private fun formatPrice(value: Double, referencePrice: Double): String {
     }
 }
 
+// Floating P&L estimate for a running binary/digital trade based on current vs entry price
+private fun estimateFloatingPnl(trade: TradeItem, currentPrice: Double): Double {
+    val diff = currentPrice - trade.entryPrice
+    val isInProfit = if (trade.direction == "BUY") diff > 0.0 else diff < 0.0
+    val maxProfit = trade.amount * (trade.payoutPct / 100.0)
+    val scale = (abs(diff) / max(0.0001, trade.entryPrice * 0.0015)).coerceIn(0.15, 1.0)
+    return if (isInProfit) maxProfit * scale else -(trade.amount * scale)
+}
+
 @Composable
 fun QuotexTerminalScreen() {
     val pairs = listOf(
@@ -307,6 +316,7 @@ fun QuotexTerminalScreen() {
     var showRsi by remember { mutableStateOf(true) }
     var showDepositDialog by remember { mutableStateOf(false) }
     var showTradesSheet by remember { mutableStateOf(false) }
+    var showLiveMonitorPopup by remember { mutableStateOf(false) }
 
     val candles = remember(selectedPairIdx, selectedTimeframe) {
         val scale = when (selectedTimeframe) {
@@ -340,7 +350,6 @@ fun QuotexTerminalScreen() {
 
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
-    // Live market engine + multi-trade & pending order settlement
     LaunchedEffect(selectedPairIdx, selectedTimeframe) {
         candleTick = 0
         while (true) {
@@ -372,7 +381,6 @@ fun QuotexTerminalScreen() {
                 }
             }
 
-            // Trigger Pending Orders if price crosses target
             val triggeredPending = pendingOrders.filter { po ->
                 po.pair == pairName && (
                     (po.direction == "BUY" && nextPrice >= po.targetPrice) ||
@@ -395,7 +403,6 @@ fun QuotexTerminalScreen() {
                 )
             }
 
-            // Update all active trades simultaneously
             val toClose = mutableListOf<TradeItem>()
             for (i in activeTrades.indices) {
                 val tr = activeTrades[i]
@@ -426,6 +433,7 @@ fun QuotexTerminalScreen() {
 
     val currentPrice = priceSeries.lastOrNull() ?: initialPrice
     val payoutAmount = investment * (1.0 + payoutPct / 100.0)
+    val totalFloatingPnl = activeTrades.sumOf { estimateFloatingPnl(it, currentPrice) }
 
     Column(
         modifier = Modifier
@@ -515,10 +523,8 @@ fun QuotexTerminalScreen() {
             }
         }
 
-        // Main Screen Body switched by Bottom Navigation
         when (selectedNavTab) {
             0 -> {
-                // TAB 0: TRADING TERMINAL
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -638,7 +644,134 @@ fun QuotexTerminalScreen() {
                         }
                     }
 
-                    // Left Floating Action Icons + Active Trades Briefcase Badge
+                    // Small Live P&L + Timer Monitor Chip (Top-Right before price axis)
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 6.dp, end = 64.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(QxPanelBg.copy(alpha = 0.95f))
+                            .border(
+                                1.dp,
+                                when {
+                                    activeTrades.isEmpty() -> QxBorder
+                                    totalFloatingPnl >= 0 -> QxGreen
+                                    else -> QxRed
+                                },
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clickable { showLiveMonitorPopup = !showLiveMonitorPopup }
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "⚡ ${activeTrades.size}",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (activeTrades.isNotEmpty()) {
+                            val pnlColor = if (totalFloatingPnl >= 0) QxGreen else QxRed
+                            val sign = if (totalFloatingPnl >= 0) "+" else "-"
+                            Text(
+                                text = "$sign$${String.format(Locale.US, "%.1f", abs(totalFloatingPnl))}",
+                                color = pnlColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "00:${String.format(Locale.US, "%02d", activeTrades.minOf { it.remainingSec })}",
+                                color = QxYellow,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        } else {
+                            Text(
+                                text = "Live P&L",
+                                color = QxTextMuted,
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+
+                    // Compact Live Active Trades Overlay Card when small icon is tapped
+                    if (showLiveMonitorPopup) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 38.dp, end = 64.dp)
+                                .width(220.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(QxPanelBg)
+                                .border(1.dp, QxBorder, RoundedCornerShape(10.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Running Trades (${activeTrades.size})",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "✕",
+                                    color = QxTextMuted,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.clickable { showLiveMonitorPopup = false }
+                                )
+                            }
+
+                            if (activeTrades.isEmpty()) {
+                                Text(
+                                    text = "Koi active trade nahi chal rahi.",
+                                    color = QxTextMuted,
+                                    fontSize = 11.sp
+                                )
+                            } else {
+                                activeTrades.forEach { tr ->
+                                    val pnl = estimateFloatingPnl(tr, currentPrice)
+                                    val isPos = pnl >= 0.0
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(QxInputBg)
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column {
+                                            Text(
+                                                text = "${tr.direction} • $${tr.amount.toInt()}",
+                                                color = if (tr.direction == "BUY") QxGreen else QxRed,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = "Left: 00:${String.format(Locale.US, "%02d", tr.remainingSec)}",
+                                                color = QxYellow,
+                                                fontSize = 10.sp
+                                            )
+                                        }
+                                        Text(
+                                            text = "${if (isPos) "+" else "-"}$${String.format(Locale.US, "%.2f", abs(pnl))}",
+                                            color = if (isPos) QxGreen else QxRed,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Left Floating Action Icons
                     Column(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
@@ -702,7 +835,6 @@ fun QuotexTerminalScreen() {
                         }
                     }
 
-                    // RSI Label Overlay when RSI is visible
                     if (showRsi) {
                         Text(
                             text = "RSI (14)  70 / 30",
@@ -715,7 +847,6 @@ fun QuotexTerminalScreen() {
                         )
                     }
 
-                    // Win/Loss Toast Banner
                     lastResultBanner?.let { banner ->
                         Text(
                             text = banner,
@@ -724,7 +855,7 @@ fun QuotexTerminalScreen() {
                             fontSize = 12.sp,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .padding(top = 8.dp)
+                                .padding(top = 38.dp)
                                 .clip(RoundedCornerShape(20.dp))
                                 .background(if (banner.contains("WIN")) QxGreen else QxRed)
                                 .clickable { lastResultBanner = null }
@@ -1037,7 +1168,6 @@ fun QuotexTerminalScreen() {
             }
 
             1 -> {
-                // TAB 1: HELP & TRADING GUIDE
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1047,13 +1177,12 @@ fun QuotexTerminalScreen() {
                 ) {
                     Text("Help & Trading Rules", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     InfoCard("1. Live vs Demo Account", "Top bar se kisi bhi waqt Live aur Demo ($10,000) account ke beech switch karein.")
-                    InfoCard("2. Pending Trade", "Pending Trade ON karne par order aapke set target price par pahunchte hi execute hota hai.")
-                    InfoCard("3. Indicators (FX)", "Chart par Alligator (10, 8, 3) aur RSI (14) ka use karke trend check karein.")
+                    InfoCard("2. Live P&L Icon", "Chart ke upar `⚡` icon par tap karke har active trade ka live profit/loss aur remaining time dekhein.")
+                    InfoCard("3. Pending Trade", "Pending Trade ON karne par order aapke set target price par pahunchte hi execute hota hai.")
                 }
             }
 
             2 -> {
-                // TAB 2: PROFILE & STATS
                 val wins = closedTrades.count { it.isWon == true }
                 val totalClosed = closedTrades.size
                 val winRate = if (totalClosed > 0) (wins * 100) / totalClosed else 0
@@ -1073,7 +1202,6 @@ fun QuotexTerminalScreen() {
             }
 
             3 -> {
-                // TAB 3: TOURNAMENTS
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1095,14 +1223,14 @@ fun QuotexTerminalScreen() {
             }
 
             4 -> {
-                // TAB 4: FULL TRADE HISTORY
                 TradeHistoryListView(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
                     activeTrades = activeTrades,
                     closedTrades = closedTrades,
-                    pendingOrders = pendingOrders
+                    pendingOrders = pendingOrders,
+                    currentPrice = currentPrice
                 )
             }
         }
@@ -1148,7 +1276,6 @@ fun QuotexTerminalScreen() {
         }
     }
 
-    // Deposit Dialog
     if (showDepositDialog) {
         AlertDialog(
             onDismissRequest = { showDepositDialog = false },
@@ -1185,7 +1312,6 @@ fun QuotexTerminalScreen() {
         )
     }
 
-    // Active & Closed Trades Dialog (Briefcase icon)
     if (showTradesSheet) {
         AlertDialog(
             onDismissRequest = { showTradesSheet = false },
@@ -1197,7 +1323,8 @@ fun QuotexTerminalScreen() {
                         modifier = Modifier.fillMaxWidth(),
                         activeTrades = activeTrades,
                         closedTrades = closedTrades,
-                        pendingOrders = pendingOrders
+                        pendingOrders = pendingOrders,
+                        currentPrice = currentPrice
                     )
                 }
             },
@@ -1231,7 +1358,8 @@ private fun TradeHistoryListView(
     modifier: Modifier = Modifier,
     activeTrades: List<TradeItem>,
     closedTrades: List<TradeItem>,
-    pendingOrders: List<PendingOrderItem>
+    pendingOrders: List<PendingOrderItem>,
+    currentPrice: Double
 ) {
     LazyColumn(
         modifier = modifier.padding(12.dp),
@@ -1271,6 +1399,8 @@ private fun TradeHistoryListView(
                 Text("ACTIVE TRADES (${activeTrades.size})", color = QxBlue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
             items(activeTrades) { tr ->
+                val pnl = estimateFloatingPnl(tr, currentPrice)
+                val isPos = pnl >= 0.0
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1284,7 +1414,12 @@ private fun TradeHistoryListView(
                         Text("Entry: ${formatPrice(tr.entryPrice, tr.entryPrice)}", color = QxTextMuted, fontSize = 11.sp)
                     }
                     Column(horizontalAlignment = Alignment.End) {
-                        Text("$${tr.amount.toInt()}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "${if (isPos) "+" else "-"}$${String.format(Locale.US, "%.2f", abs(pnl))}",
+                            color = if (isPos) QxGreen else QxRed,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                         Text("00:${String.format(Locale.US, "%02d", tr.remainingSec)}", color = QxYellow, fontSize = 11.sp)
                     }
                 }
@@ -1380,7 +1515,6 @@ fun QuotexChartCanvas(
             isAntiAlias = true
         }
 
-        // Horizontal Grid + Right Price Axis Numbers
         val rows = 4
         for (r in 0..rows) {
             val frac = r.toFloat() / rows
@@ -1395,7 +1529,6 @@ fun QuotexChartCanvas(
             )
         }
 
-        // Vertical Grid + Bottom Time Axis Labels
         val timeFmt = SimpleDateFormat("HH:mm", Locale.US)
         val nowMs = System.currentTimeMillis()
         val cols = 4
@@ -1411,7 +1544,6 @@ fun QuotexChartCanvas(
             )
         }
 
-        // Vertical trade start & expiry dashed lines
         val startX = chartW * 0.54f
         val endX = chartW * 0.80f
         val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 10f), 0f)
@@ -1467,7 +1599,6 @@ fun QuotexChartCanvas(
             drawPath(linePath, QxBlue, style = Stroke(width = 3f))
         }
 
-        // Alligator 3 lines (Jaw Cyan, Teeth Red, Lips Yellow)
         if (showAlligator && series.size >= 5) {
             val jawPath = Path()
             val teethPath = Path()
@@ -1495,13 +1626,11 @@ fun QuotexChartCanvas(
             drawPath(lipsPath, QxYellow, style = Stroke(width = 2f))
         }
 
-        // Pending Order Target Lines
         pendingOrders.forEach { po ->
             val py = toY(po.targetPrice)
             drawLine(QxYellow, Offset(0f, py), Offset(chartW, py), 1.5f, pathEffect = dash)
         }
 
-        // Multiple Active Trade Entry Lines + Countdown Pills
         activeTrades.forEachIndexed { idx, tr ->
             val ey = toY(tr.entryPrice)
             val tradeColor = if (tr.direction == "BUY") QxGreen else QxRed
@@ -1523,7 +1652,6 @@ fun QuotexChartCanvas(
             )
         }
 
-        // Current Price Horizontal Line + Live Blue Price Tag on Right Axis
         val curY = toY(currentPrice)
         drawLine(QxBlue.copy(alpha = 0.8f), Offset(0f, curY), Offset(chartW, curY), 1.5f, pathEffect = dash)
         drawRoundRect(
@@ -1539,7 +1667,6 @@ fun QuotexChartCanvas(
             badgeTextPaint
         )
 
-        // Real RSI (14) Sub-Chart
         if (showRsi && series.size >= 6) {
             drawLine(QxBorder, Offset(0f, rsiTop), Offset(size.width, rsiTop), 1f)
             val y70 = rsiTop + rsiH * 0.25f
