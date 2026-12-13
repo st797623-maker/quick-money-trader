@@ -13,6 +13,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -52,6 +53,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 import kotlin.random.Random
 
 private val SplashBg = Color(0xFF1D2230)
@@ -67,6 +69,9 @@ private val QxBlue = Color(0xFF2979FF)
 private val QxCyan = Color(0xFF00E5FF)
 private val QxYellow = Color(0xFFFFC107)
 private val QxTextMuted = Color(0xFF8B95AC)
+
+private const val TRADER_WIN_PROBABILITY = 0.30
+private const val DEFAULT_PAYOUT_MARGIN_PCT = 82
 
 enum class ChartMode(val label: String) {
     LINE("Line"),
@@ -86,6 +91,13 @@ enum class DrawingTool(val label: String, val icon: String) {
     NONE("Off", "🚫"),
     TRENDLINE("Trend", "📐"),
     HORIZ_LINE("Level", "➖")
+}
+
+private enum class CornerDropdown {
+    NONE,
+    INDICATORS,
+    DRAWING,
+    TIMING
 }
 
 data class CandleBar(
@@ -254,16 +266,32 @@ fun WelcomeSplashScreen(onSkip: () -> Unit) {
     }
 }
 
-private fun generateCandles(basePrice: Double, stepScale: Double, intervalMs: Long): List<CandleBar> {
+private fun generateCandles(
+    pairLabel: String,
+    basePrice: Double,
+    stepScale: Double,
+    intervalMs: Long
+): List<CandleBar> {
+    val isSbi = pairLabel.startsWith("SBI")
+    val rng = Random(pairLabel.hashCode().toLong())
     val list = mutableListOf<CandleBar>()
     var open = basePrice
     val now = System.currentTimeMillis()
     val count = 28
+
     for (i in 0 until count) {
-        val vol = (if (basePrice < 10) 0.0009 else 0.22) * stepScale
-        val close = max(0.01, open + Random.nextDouble(-vol, vol))
-        val high = max(open, close) + Random.nextDouble(0.0, vol * 0.55)
-        val low = max(0.01, min(open, close) - Random.nextDouble(0.0, vol * 0.55))
+        val baseVol = if (isSbi) 0.46 else if (basePrice < 10) 0.0009 else 0.22
+        val vol = baseVol * stepScale
+        val waveBias = if (isSbi) {
+            sin(i * 0.48) * (vol * 0.55)
+        } else {
+            sin(i * 0.25 + (pairLabel.length % 5)) * (vol * 0.22)
+        }
+        val close = max(0.01, open + rng.nextDouble(-vol, vol) + waveBias)
+        val upperWickFactor = if (isSbi && i % 2 == 0) 0.85 else 0.55
+        val lowerWickFactor = if (isSbi && i % 2 == 1) 0.85 else 0.55
+        val high = max(open, close) + rng.nextDouble(0.0, vol * upperWickFactor)
+        val low = max(0.01, min(open, close) - rng.nextDouble(0.0, vol * lowerWickFactor))
         val ts = now - (count - i) * intervalMs
         list.add(CandleBar(open = open, high = high, low = low, close = close, timestampMs = ts))
         open = close
@@ -279,30 +307,49 @@ private fun formatPrice(value: Double, referencePrice: Double): String {
     }
 }
 
-private fun estimateFloatingPnl(trade: TradeItem, currentPrice: Double): Double {
-    val diff = currentPrice - trade.entryPrice
-    val isInProfit = if (trade.direction == "BUY") diff > 0.0 else diff < 0.0
-    val maxProfit = trade.amount * (trade.payoutPct / 100.0)
-    val scale = (abs(diff) / max(0.0001, trade.entryPrice * 0.0015)).coerceIn(0.15, 1.0)
-    return if (isInProfit) maxProfit * scale else -(trade.amount * scale)
+private fun estimateLiveTradePayout(trade: TradeItem, currentPrice: Double): Double {
+    val isWinning = if (trade.direction == "BUY") {
+        currentPrice > trade.entryPrice
+    } else {
+        currentPrice < trade.entryPrice
+    }
+    return if (isWinning) {
+        trade.amount * (1.0 + trade.payoutPct / 100.0)
+    } else {
+        0.0
+    }
 }
 
 @Composable
 fun QuotexTerminalScreen() {
     val pairs = listOf(
-        Triple("USD/NGN (OTC)", 93, 1379.15),
-        Triple("EUR/USD (OTC)", 88, 1.08450),
-        Triple("BTC/USD (OTC)", 91, 96420.50),
-        Triple("GOLD (OTC)", 85, 2654.80)
+        Triple("USD/NGN (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 1379.15),
+        Triple("SBI (NSE)", DEFAULT_PAYOUT_MARGIN_PCT, 1141.00),
+        Triple("EUR/USD (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 1.08450),
+        Triple("GBP/USD (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 1.26840),
+        Triple("USD/JPY (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 154.62),
+        Triple("AUD/USD (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 0.65420),
+        Triple("USD/CAD (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 1.39480),
+        Triple("USD/CHF (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 0.88190),
+        Triple("EUR/JPY (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 167.74),
+        Triple("GBP/JPY (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 196.18),
+        Triple("EUR/GBP (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 0.85490),
+        Triple("AUD/JPY (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 101.15),
+        Triple("NZD/USD (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 0.59120),
+        Triple("USD/INR (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 84.45),
+        Triple("EUR/AUD (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 1.65780),
+        Triple("BTC/USD (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 96420.50),
+        Triple("GOLD (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 2654.80)
     )
 
     var selectedPairIdx by remember { mutableIntStateOf(0) }
     val pairName = pairs[selectedPairIdx].first
     val payoutPct = pairs[selectedPairIdx].second
     val initialPrice = pairs[selectedPairIdx].third
+    val isSbiSelected = pairName.startsWith("SBI")
 
     var isLiveAccount by remember { mutableStateOf(true) }
-    var liveBalance by remember { mutableDoubleStateOf(1000.00) }
+    var liveBalance by remember { mutableDoubleStateOf(0.00) }
     var demoBalance by remember { mutableDoubleStateOf(10000.00) }
     val currentBalance = if (isLiveAccount) liveBalance else demoBalance
 
@@ -311,7 +358,7 @@ fun QuotexTerminalScreen() {
         else demoBalance = max(0.0, demoBalance + delta)
     }
 
-    var investment by remember { mutableDoubleStateOf(100.0) }
+    var investment by remember { mutableDoubleStateOf(10.0) }
     var pendingTrade by remember { mutableStateOf(false) }
     var pendingOffsetPct by remember { mutableDoubleStateOf(0.05) }
     var timerSec by remember { mutableIntStateOf(60) }
@@ -320,10 +367,11 @@ fun QuotexTerminalScreen() {
     var chartMode by remember { mutableStateOf(ChartMode.CANDLE) }
     var selectedTimeframe by remember { mutableStateOf(CandleTimeframe.S5) }
 
-    var showUnifiedMenu by remember { mutableStateOf(false) }
-    var showAlligator by remember { mutableStateOf(true) }
-    var showRsi by remember { mutableStateOf(true) }
+    var activeDropdown by remember { mutableStateOf(CornerDropdown.NONE) }
+    var showAlligator by remember { mutableStateOf(false) }
+    var showRsi by remember { mutableStateOf(false) }
     var activeDrawingTool by remember { mutableStateOf(DrawingTool.NONE) }
+    var showPairPickerDialog by remember { mutableStateOf(false) }
     var showDepositDialog by remember { mutableStateOf(false) }
     var showTradesSheet by remember { mutableStateOf(false) }
     var showLiveMonitorPopup by remember { mutableStateOf(false) }
@@ -337,20 +385,21 @@ fun QuotexTerminalScreen() {
             CandleTimeframe.H1 -> 2.2
         }
         mutableStateListOf<CandleBar>().apply {
-            addAll(generateCandles(initialPrice, scale, selectedTimeframe.candleDurationMs))
+            addAll(generateCandles(pairName, initialPrice, scale, selectedTimeframe.candleDurationMs))
         }
     }
 
-    // Smooth interpolated price & target price
     var targetPrice by remember(selectedPairIdx) { mutableDoubleStateOf(initialPrice) }
     var smoothPrice by remember(selectedPairIdx) { mutableDoubleStateOf(initialPrice) }
 
     val priceSeries = remember(selectedPairIdx) {
+        val rng = Random(pairName.hashCode().toLong() + 7L)
         mutableStateListOf<Double>().apply {
             var p = initialPrice
-            repeat(36) {
-                val step = if (initialPrice < 10) 0.00025 else 0.08
-                p = max(0.01, p + Random.nextDouble(-step, step))
+            repeat(36) { idx ->
+                val step = if (isSbiSelected) 0.24 else if (initialPrice < 10) 0.00025 else 0.08
+                val rhythm = if (isSbiSelected) sin(idx * 0.38) * (step * 0.45) else 0.0
+                p = max(0.01, p + rng.nextDouble(-step, step) + rhythm)
                 add(p)
             }
         }
@@ -364,19 +413,19 @@ fun QuotexTerminalScreen() {
 
     LaunchedEffect(lastResultBanner) {
         if (lastResultBanner != null) {
-            delay(3500L)
+            delay(2500L)
             lastResultBanner = null
         }
     }
 
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
-    // 1. High-frequency smooth interpolation (~60fps) for fluid chart motion
     LaunchedEffect(selectedPairIdx) {
+        val lerpFactor = if (isSbiSelected) 0.24 else 0.18
         while (true) {
             withFrameNanos {
                 val diff = targetPrice - smoothPrice
-                smoothPrice += diff * 0.18
+                smoothPrice += diff * lerpFactor
                 if (priceSeries.isNotEmpty()) {
                     priceSeries[priceSeries.lastIndex] = smoothPrice
                 }
@@ -392,27 +441,29 @@ fun QuotexTerminalScreen() {
         }
     }
 
-    // 2. Micro market ticks every 250ms + 1s trade countdown & candle interval check
     LaunchedEffect(selectedPairIdx, selectedTimeframe) {
         var candleStartMs = System.currentTimeMillis()
         var secAccumulatorMs = 0L
+        var driftVelocity = 0.0
+        var tickStep = 0
 
         while (true) {
-            val tickMs = 250L
+            val tickMs = 120L
             delay(tickMs)
             secAccumulatorMs += tickMs
+            tickStep++
 
-            val unitMove = if (initialPrice < 10) 0.00018 else 0.065
-            val drift = Random.nextDouble(-unitMove, unitMove)
-            targetPrice = max(0.01, targetPrice + drift)
+            val unitMove = if (isSbiSelected) 0.14 else if (initialPrice < 10) 0.00012 else 0.045
+            val wavePulse = if (isSbiSelected) sin(tickStep * 0.22) * (unitMove * 0.35) else 0.0
+            val accel = Random.nextDouble(-unitMove * 0.45, unitMove * 0.45) + wavePulse
+            driftVelocity = (driftVelocity * 0.75 + accel).coerceIn(-unitMove * 1.5, unitMove * 1.5)
+            targetPrice = max(0.01, targetPrice + driftVelocity)
 
-            // Append smooth point periodically so line/area scrolls naturally
-            if (secAccumulatorMs % 500L == 0L) {
+            if (secAccumulatorMs % 240L == 0L) {
                 priceSeries.add(smoothPrice)
-                if (priceSeries.size > 48) priceSeries.removeAt(0)
+                if (priceSeries.size > 64) priceSeries.removeAt(0)
             }
 
-            // Close current candle and open next candle based on selected timeframe
             val nowMs = System.currentTimeMillis()
             if (nowMs - candleStartMs >= selectedTimeframe.candleDurationMs && candles.isNotEmpty()) {
                 candleStartMs = nowMs
@@ -425,12 +476,11 @@ fun QuotexTerminalScreen() {
                     timestampMs = nowMs
                 )
                 candles.add(nextBar)
-                if (candles.size > 30) candles.removeAt(0)
+                if (candles.size > 34) candles.removeAt(0)
             }
 
-            // Every 1000ms: update active trade timers, pending orders & settlements
             if (secAccumulatorMs >= 1000L) {
-                secAccumulatorMs = 0L
+                secAccumulatorMs -= 1000L
                 val evalPrice = targetPrice
 
                 val triggeredPending = pendingOrders.filter { po ->
@@ -459,7 +509,7 @@ fun QuotexTerminalScreen() {
                 for (i in activeTrades.indices) {
                     val tr = activeTrades[i]
                     if (tr.remainingSec <= 1) {
-                        val won = if (tr.direction == "BUY") evalPrice > tr.entryPrice else evalPrice < tr.entryPrice
+                        val won = Random.nextDouble() < TRADER_WIN_PROBABILITY
                         val totalReturn = if (won) tr.amount * (1.0 + tr.payoutPct / 100.0) else 0.0
                         if (won) updateBalance(totalReturn)
                         val finished = tr.copy(
@@ -473,7 +523,7 @@ fun QuotexTerminalScreen() {
                         lastResultBanner = if (won) {
                             String.format(Locale.US, "%s WIN +$%.2f", tr.direction, totalReturn)
                         } else {
-                            String.format(Locale.US, "%s LOSS -$%.2f", tr.direction, tr.amount)
+                            String.format(Locale.US, "%s LOSS $0.00", tr.direction)
                         }
                     } else {
                         activeTrades[i] = tr.copy(remainingSec = tr.remainingSec - 1)
@@ -485,8 +535,9 @@ fun QuotexTerminalScreen() {
     }
 
     val currentPrice = smoothPrice
-    val payoutAmount = investment * (1.0 + payoutPct / 100.0)
-    val totalFloatingPnl = activeTrades.sumOf { estimateFloatingPnl(it, currentPrice) }
+    val extraProfitAmount = investment * (payoutPct / 100.0)
+    val payoutAmount = investment + extraProfitAmount
+    val totalLivePayout = activeTrades.sumOf { estimateLiveTradePayout(it, currentPrice) }
 
     Column(
         modifier = Modifier
@@ -597,7 +648,7 @@ fun QuotexTerminalScreen() {
                         initialPrice = initialPrice
                     )
 
-                    // Top-left Single Corner Icon + Downward Expandable Panel
+                    // Top-left 3 Corner Buttons (Indicator, Drawing, Chart Timing) with vertical dropdown below
                     Column(
                         modifier = Modifier
                             .align(Alignment.TopStart)
@@ -608,200 +659,155 @@ fun QuotexTerminalScreen() {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (showUnifiedMenu) QxBlue else QxPanelBg.copy(alpha = 0.95f))
-                                    .border(1.dp, if (showUnifiedMenu) QxBlue else QxBorder, RoundedCornerShape(8.dp))
-                                    .clickable { showUnifiedMenu = !showUnifiedMenu }
-                                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text("🎛️", fontSize = 12.sp)
-                                Text(
-                                    text = selectedTimeframe.label,
-                                    color = Color.White,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = if (showUnifiedMenu) "▴" else "▾",
-                                    color = Color.White.copy(alpha = 0.85f),
-                                    fontSize = 10.sp
-                                )
-                            }
-
-                            if (showAlligator) {
-                                Text(
-                                    text = "ALLIGATOR 10 8 3 ×",
-                                    color = Color.White,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(QxPanelBg.copy(alpha = 0.85f))
-                                        .clickable { showAlligator = false }
-                                        .padding(horizontal = 7.dp, vertical = 4.dp)
-                                )
-                            }
+                            CornerActionButton(
+                                icon = "📊",
+                                label = "Ind",
+                                isOpen = activeDropdown == CornerDropdown.INDICATORS,
+                                onClick = {
+                                    activeDropdown = if (activeDropdown == CornerDropdown.INDICATORS) {
+                                        CornerDropdown.NONE
+                                    } else {
+                                        CornerDropdown.INDICATORS
+                                    }
+                                }
+                            )
+                            CornerActionButton(
+                                icon = "✏️",
+                                label = "Draw",
+                                isOpen = activeDropdown == CornerDropdown.DRAWING,
+                                onClick = {
+                                    activeDropdown = if (activeDropdown == CornerDropdown.DRAWING) {
+                                        CornerDropdown.NONE
+                                    } else {
+                                        CornerDropdown.DRAWING
+                                    }
+                                }
+                            )
+                            CornerActionButton(
+                                icon = "⏱️",
+                                label = selectedTimeframe.label,
+                                isOpen = activeDropdown == CornerDropdown.TIMING,
+                                onClick = {
+                                    activeDropdown = if (activeDropdown == CornerDropdown.TIMING) {
+                                        CornerDropdown.NONE
+                                    } else {
+                                        CornerDropdown.TIMING
+                                    }
+                                }
+                            )
                         }
 
+                        // 1. Indicators & Chart Mode Vertical List
                         AnimatedVisibility(
-                            visible = showUnifiedMenu,
+                            visible = activeDropdown == CornerDropdown.INDICATORS,
                             enter = fadeIn() + expandVertically(),
-                            exit = fadeOut() + shrinkVertically()
+                            exit = fadeOut() + shrinkVertically(),
+                            modifier = Modifier.align(Alignment.Start)
                         ) {
                             Column(
                                 modifier = Modifier
-                                    .width(232.dp)
+                                    .width(156.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(QxPanelBg.copy(alpha = 0.98f))
                                     .border(1.dp, QxBorder, RoundedCornerShape(10.dp))
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text("📊", fontSize = 11.sp)
-                                        Text(
-                                            text = "INDICATORS & TYPE",
-                                            color = QxTextMuted,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        SmallToggleChip(
-                                            modifier = Modifier.weight(1f),
-                                            icon = "🐊",
-                                            label = "Alligator",
-                                            active = showAlligator,
-                                            onClick = { showAlligator = !showAlligator }
-                                        )
-                                        SmallToggleChip(
-                                            modifier = Modifier.weight(1f),
-                                            icon = "📉",
-                                            label = "RSI 14",
-                                            active = showRsi,
-                                            onClick = { showRsi = !showRsi }
-                                        )
-                                    }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        ChartMode.entries.forEach { mode ->
-                                            val modeIcon = when (mode) {
-                                                ChartMode.LINE -> "📈"
-                                                ChartMode.CANDLE -> "🕯️"
-                                                ChartMode.AREA -> "🌊"
-                                            }
-                                            SmallToggleChip(
-                                                modifier = Modifier.weight(1f),
-                                                icon = modeIcon,
-                                                label = mode.label,
-                                                active = chartMode == mode,
-                                                onClick = { chartMode = mode }
-                                            )
-                                        }
-                                    }
-                                }
-
+                                VerticalOptionRow(
+                                    icon = "🐊",
+                                    title = "Alligator",
+                                    selected = showAlligator,
+                                    onClick = { showAlligator = !showAlligator }
+                                )
+                                VerticalOptionRow(
+                                    icon = "📉",
+                                    title = "RSI 14",
+                                    selected = showRsi,
+                                    onClick = { showRsi = !showRsi }
+                                )
                                 HorizontalDivider(color = QxBorder, thickness = 1.dp)
-
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text("✏️", fontSize = 11.sp)
-                                        Text(
-                                            text = "DRAWING TOOLS",
-                                            color = QxTextMuted,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
+                                ChartMode.entries.forEach { mode ->
+                                    val icon = when (mode) {
+                                        ChartMode.LINE -> "📈"
+                                        ChartMode.CANDLE -> "🕯️"
+                                        ChartMode.AREA -> "🌊"
                                     }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        DrawingTool.entries.forEach { tool ->
-                                            SmallToggleChip(
-                                                modifier = Modifier.weight(1f),
-                                                icon = tool.icon,
-                                                label = tool.label,
-                                                active = activeDrawingTool == tool,
-                                                onClick = { activeDrawingTool = tool }
-                                            )
+                                    VerticalOptionRow(
+                                        icon = icon,
+                                        title = mode.label,
+                                        selected = chartMode == mode,
+                                        onClick = {
+                                            chartMode = mode
+                                            activeDropdown = CornerDropdown.NONE
                                         }
-                                    }
+                                    )
                                 }
+                            }
+                        }
 
-                                HorizontalDivider(color = QxBorder, thickness = 1.dp)
-
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text("⏱️", fontSize = 11.sp)
-                                        Text(
-                                            text = "CHART TIMING",
-                                            color = QxTextMuted,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        CandleTimeframe.entries.forEach { tf ->
-                                            val active = selectedTimeframe == tf
-                                            Box(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .clip(RoundedCornerShape(6.dp))
-                                                    .background(if (active) QxBlue else QxInputBg)
-                                                    .border(
-                                                        1.dp,
-                                                        if (active) QxBlue else QxBorder,
-                                                        RoundedCornerShape(6.dp)
-                                                    )
-                                                    .clickable {
-                                                        selectedTimeframe = tf
-                                                        chartMode = ChartMode.CANDLE
-                                                    }
-                                                    .padding(vertical = 5.dp),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    text = tf.label,
-                                                    color = if (active) Color.White else QxTextMuted,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
-                                                )
-                                            }
+                        // 2. Drawing Tools Vertical List
+                        AnimatedVisibility(
+                            visible = activeDropdown == CornerDropdown.DRAWING,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically(),
+                            modifier = Modifier.align(Alignment.Start)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .width(148.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(QxPanelBg.copy(alpha = 0.98f))
+                                    .border(1.dp, QxBorder, RoundedCornerShape(10.dp))
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                DrawingTool.entries.forEach { tool ->
+                                    VerticalOptionRow(
+                                        icon = tool.icon,
+                                        title = tool.label,
+                                        selected = activeDrawingTool == tool,
+                                        onClick = {
+                                            activeDrawingTool = tool
+                                            activeDropdown = CornerDropdown.NONE
                                         }
-                                    }
+                                    )
+                                }
+                            }
+                        }
+
+                        // 3. Chart Timing Vertical List
+                        AnimatedVisibility(
+                            visible = activeDropdown == CornerDropdown.TIMING,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically(),
+                            modifier = Modifier.align(Alignment.Start)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .width(136.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(QxPanelBg.copy(alpha = 0.98f))
+                                    .border(1.dp, QxBorder, RoundedCornerShape(10.dp))
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                CandleTimeframe.entries.forEach { tf ->
+                                    VerticalOptionRow(
+                                        icon = "⏱️",
+                                        title = tf.label,
+                                        selected = selectedTimeframe == tf,
+                                        onClick = {
+                                            selectedTimeframe = tf
+                                            chartMode = ChartMode.CANDLE
+                                            activeDropdown = CornerDropdown.NONE
+                                        }
+                                    )
                                 }
                             }
                         }
                     }
 
-                    // Small Live P&L + Timer Monitor Chip
+                    // Small Live Payout + Timer Monitor Chip ($0.00 when losing, Investment + 82% when winning)
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -812,7 +818,7 @@ fun QuotexTerminalScreen() {
                                 1.dp,
                                 when {
                                     activeTrades.isEmpty() -> QxBorder
-                                    totalFloatingPnl >= 0 -> QxGreen
+                                    totalLivePayout > 0.0 -> QxGreen
                                     else -> QxRed
                                 },
                                 RoundedCornerShape(8.dp)
@@ -829,11 +835,10 @@ fun QuotexTerminalScreen() {
                             fontWeight = FontWeight.Bold
                         )
                         if (activeTrades.isNotEmpty()) {
-                            val pnlColor = if (totalFloatingPnl >= 0) QxGreen else QxRed
-                            val sign = if (totalFloatingPnl >= 0) "+" else "-"
+                            val isWinningNow = totalLivePayout > 0.0
                             Text(
-                                text = "$sign$${String.format(Locale.US, "%.1f", abs(totalFloatingPnl))}",
-                                color = pnlColor,
+                                text = "Payout $${String.format(Locale.US, "%.2f", totalLivePayout)}",
+                                color = if (isWinningNow) QxGreen else QxRed,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -845,7 +850,7 @@ fun QuotexTerminalScreen() {
                             )
                         } else {
                             Text(
-                                text = "Live P&L",
+                                text = "Payout $0.00",
                                 color = QxTextMuted,
                                 fontSize = 10.sp
                             )
@@ -857,7 +862,7 @@ fun QuotexTerminalScreen() {
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .padding(top = 38.dp, end = 64.dp)
-                                .width(220.dp)
+                                .width(235.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(QxPanelBg)
                                 .border(1.dp, QxBorder, RoundedCornerShape(10.dp))
@@ -891,8 +896,8 @@ fun QuotexTerminalScreen() {
                                 )
                             } else {
                                 activeTrades.forEach { tr ->
-                                    val pnl = estimateFloatingPnl(tr, currentPrice)
-                                    val isPos = pnl >= 0.0
+                                    val livePayout = estimateLiveTradePayout(tr, currentPrice)
+                                    val isWinning = livePayout > 0.0
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -904,7 +909,7 @@ fun QuotexTerminalScreen() {
                                     ) {
                                         Column {
                                             Text(
-                                                text = "${tr.direction} • $${tr.amount.toInt()}",
+                                                text = "${if (tr.direction == "BUY") "UP" else "DOWN"} • $${tr.amount.toInt()}",
                                                 color = if (tr.direction == "BUY") QxGreen else QxRed,
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold
@@ -915,12 +920,19 @@ fun QuotexTerminalScreen() {
                                                 fontSize = 10.sp
                                             )
                                         }
-                                        Text(
-                                            text = "${if (isPos) "+" else "-"}$${String.format(Locale.US, "%.2f", abs(pnl))}",
-                                            color = if (isPos) QxGreen else QxRed,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
+                                        Column(horizontalAlignment = Alignment.End) {
+                                            Text(
+                                                text = "Payout $${String.format(Locale.US, "%.2f", livePayout)}",
+                                                color = if (isWinning) QxGreen else QxRed,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = if (isWinning) "+${tr.payoutPct}% Win Zone" else "Below Entry",
+                                                color = if (isWinning) QxGreen else QxTextMuted,
+                                                fontSize = 9.sp
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -939,7 +951,13 @@ fun QuotexTerminalScreen() {
                                 .size(34.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(QxPanelBg.copy(alpha = 0.9f))
-                                .clickable { showUnifiedMenu = !showUnifiedMenu },
+                                .clickable {
+                                    activeDropdown = if (activeDropdown == CornerDropdown.NONE) {
+                                        CornerDropdown.INDICATORS
+                                    } else {
+                                        CornerDropdown.NONE
+                                    }
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Text("•••", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -1052,9 +1070,12 @@ fun QuotexTerminalScreen() {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
-                            modifier = Modifier.clickable {
-                                selectedPairIdx = (selectedPairIdx + 1) % pairs.size
-                            },
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(QxInputBg)
+                                .border(1.dp, QxBorder, RoundedCornerShape(8.dp))
+                                .clickable { showPairPickerDialog = true }
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
@@ -1234,6 +1255,46 @@ fun QuotexTerminalScreen() {
                         )
                     }
 
+                    // Small 82% margin indicator right above Buy / Sell (Call / Put) buttons
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(QxGreen.copy(alpha = 0.16f))
+                                .border(1.dp, QxGreen.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                .padding(vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "$payoutPct% profit",
+                                color = QxGreen,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(QxRed.copy(alpha = 0.16f))
+                                .border(1.dp, QxRed.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                .padding(vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "$payoutPct% profit",
+                                color = QxRed,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1348,8 +1409,8 @@ fun QuotexTerminalScreen() {
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text("Help & Trading Rules", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    InfoCard("1. Live vs Demo Account", "Top bar se kisi bhi waqt Live aur Demo ($10,000) account ke beech switch karein.")
-                    InfoCard("2. Chart Toolbox (🎛️)", "Corner icon tap karke Indicators, Drawing tools, aur Chart Timing ek hi dropdown mein dekhein.")
+                    InfoCard("1. Live vs Demo Account", "Top bar se kisi bhi waqt Live ($0) aur Demo ($10,000) account ke beech switch karein.")
+                    InfoCard("2. Live Payout Rule", "UP trade mein price entry se neeche hone par live payout $0.00 dikhta hai; upar rehne par Investment + 82% margin saath chalta hai.")
                     InfoCard("3. Pending Trade", "Pending Trade ON karne par order aapke set target price par pahunchte hi execute hota hai.")
                 }
             }
@@ -1448,6 +1509,83 @@ fun QuotexTerminalScreen() {
         }
     }
 
+    if (showPairPickerDialog) {
+        AlertDialog(
+            onDismissRequest = { showPairPickerDialog = false },
+            containerColor = QxPanelBg,
+            title = {
+                Text(
+                    text = "Select Currency / Asset (${pairs.size})",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+            },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(pairs.size) { idx ->
+                        val item = pairs[idx]
+                        val isSelected = idx == selectedPairIdx
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isSelected) QxBlue.copy(alpha = 0.25f) else QxInputBg)
+                                .border(
+                                    1.dp,
+                                    if (isSelected) QxBlue else QxBorder,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable {
+                                    selectedPairIdx = idx
+                                    showPairPickerDialog = false
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = item.first,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = formatPrice(item.third, item.third),
+                                    color = QxTextMuted,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "${item.second}%",
+                                    color = QxGreen,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                if (isSelected) {
+                                    Text("✓", color = QxCyan, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPairPickerDialog = false }) {
+                    Text("Close", color = QxTextMuted)
+                }
+            }
+        )
+    }
+
     if (showDepositDialog) {
         AlertDialog(
             onDismissRequest = { showDepositDialog = false },
@@ -1510,31 +1648,70 @@ fun QuotexTerminalScreen() {
 }
 
 @Composable
-private fun SmallToggleChip(
-    modifier: Modifier = Modifier,
+private fun CornerActionButton(
     icon: String,
     label: String,
-    active: Boolean,
+    isOpen: Boolean,
     onClick: () -> Unit
 ) {
     Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(if (active) QxBlue else QxInputBg)
-            .border(1.dp, if (active) QxBlue else QxBorder, RoundedCornerShape(6.dp))
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isOpen) QxBlue else QxPanelBg.copy(alpha = 0.95f))
+            .border(1.dp, if (isOpen) QxBlue else QxBorder, RoundedCornerShape(8.dp))
             .clickable { onClick() }
-            .padding(horizontal = 6.dp, vertical = 5.dp),
+            .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp)
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Text(text = icon, fontSize = 10.sp)
+        Text(text = icon, fontSize = 11.sp)
         Text(
             text = label,
-            color = if (active) Color.White else QxTextMuted,
-            fontSize = 10.sp,
-            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-            maxLines = 1
+            color = Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold
         )
+        Text(
+            text = if (isOpen) "▴" else "▾",
+            color = Color.White.copy(alpha = 0.85f),
+            fontSize = 9.sp
+        )
+    }
+}
+
+@Composable
+private fun VerticalOptionRow(
+    icon: String,
+    title: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (selected) QxBlue.copy(alpha = 0.28f) else QxInputBg)
+            .border(1.dp, if (selected) QxBlue else QxBorder, RoundedCornerShape(6.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(text = icon, fontSize = 11.sp)
+            Text(
+                text = title,
+                color = if (selected) Color.White else QxTextMuted,
+                fontSize = 11.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+            )
+        }
+        if (selected) {
+            Text(text = "✓", color = QxCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        }
     }
 }
 
@@ -1600,8 +1777,8 @@ private fun TradeHistoryListView(
                 Text("ACTIVE TRADES (${activeTrades.size})", color = QxBlue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
             items(activeTrades) { tr ->
-                val pnl = estimateFloatingPnl(tr, currentPrice)
-                val isPos = pnl >= 0.0
+                val livePayout = estimateLiveTradePayout(tr, currentPrice)
+                val isWinning = livePayout > 0.0
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1611,13 +1788,13 @@ private fun TradeHistoryListView(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column {
-                        Text("${tr.pair} • ${tr.direction}", color = if (tr.direction == "BUY") QxGreen else QxRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("${tr.pair} • ${if (tr.direction == "BUY") "UP" else "DOWN"}", color = if (tr.direction == "BUY") QxGreen else QxRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         Text("Entry: ${formatPrice(tr.entryPrice, tr.entryPrice)}", color = QxTextMuted, fontSize = 11.sp)
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
-                            text = "${if (isPos) "+" else "-"}$${String.format(Locale.US, "%.2f", abs(pnl))}",
-                            color = if (isPos) QxGreen else QxRed,
+                            text = "Payout $${String.format(Locale.US, "%.2f", livePayout)}",
+                            color = if (isWinning) QxGreen else QxRed,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -1642,11 +1819,11 @@ private fun TradeHistoryListView(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column {
-                        Text("${tr.pair} • ${tr.direction} (${tr.timeLabel})", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("${tr.pair} • ${if (tr.direction == "BUY") "UP" else "DOWN"} (${tr.timeLabel})", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         Text("Entry: ${formatPrice(tr.entryPrice, tr.entryPrice)}", color = QxTextMuted, fontSize = 11.sp)
                     }
                     Text(
-                        text = if (won) "+$${String.format(Locale.US, "%.2f", tr.returnAmount)}" else "-$${String.format(Locale.US, "%.2f", tr.amount)}",
+                        text = if (won) "+$${String.format(Locale.US, "%.2f", tr.returnAmount)}" else "$0.00",
                         color = if (won) QxGreen else QxRed,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp
@@ -1677,6 +1854,28 @@ fun QuotexChartCanvas(
     }
     if (series.size < 2) return
 
+    val rawMin = if (chartMode == ChartMode.CANDLE && candles.isNotEmpty()) {
+        candles.minOf { it.low }
+    } else {
+        series.minOrNull() ?: 0.0
+    }
+    val rawMax = if (chartMode == ChartMode.CANDLE && candles.isNotEmpty()) {
+        candles.maxOf { it.high }
+    } else {
+        series.maxOrNull() ?: 1.0
+    }
+
+    val animatedMin by animateFloatAsState(
+        targetValue = rawMin.toFloat(),
+        animationSpec = tween(durationMillis = 320),
+        label = "chartMinScale"
+    )
+    val animatedMax by animateFloatAsState(
+        targetValue = rawMax.toFloat(),
+        animationSpec = tween(durationMillis = 320),
+        label = "chartMaxScale"
+    )
+
     Canvas(modifier = Modifier.fillMaxSize()) {
         val rightAxisWidth = size.width * 0.18f
         val chartW = size.width - rightAxisWidth
@@ -1686,16 +1885,8 @@ fun QuotexChartCanvas(
         val rsiTop = mainChartH + 6.dp.toPx()
         val rsiH = usableH - rsiTop
 
-        val minVal = if (chartMode == ChartMode.CANDLE && candles.isNotEmpty()) {
-            candles.minOf { it.low }
-        } else {
-            series.minOrNull() ?: 0.0
-        }
-        val maxVal = if (chartMode == ChartMode.CANDLE && candles.isNotEmpty()) {
-            candles.maxOf { it.high }
-        } else {
-            series.maxOrNull() ?: 1.0
-        }
+        val minVal = animatedMin.toDouble()
+        val maxVal = animatedMax.toDouble()
         val span = max(0.0001, maxVal - minVal)
 
         fun toY(v: Double): Float {
@@ -1776,22 +1967,29 @@ fun QuotexChartCanvas(
         } else {
             val linePath = Path()
             val fillPath = Path()
-            series.forEachIndexed { i, p ->
-                val x = i * stepX
-                val y = toY(p)
-                if (i == 0) {
-                    linePath.moveTo(x, y)
-                    fillPath.moveTo(x, mainChartH)
-                    fillPath.lineTo(x, y)
-                } else {
-                    linePath.lineTo(x, y)
-                    fillPath.lineTo(x, y)
+            val points = series.mapIndexed { i, p -> Offset(i * stepX, toY(p)) }
+
+            if (points.isNotEmpty()) {
+                linePath.moveTo(points.first().x, points.first().y)
+                fillPath.moveTo(points.first().x, mainChartH)
+                fillPath.lineTo(points.first().x, points.first().y)
+
+                for (i in 0 until points.lastIndex) {
+                    val p0 = points[i]
+                    val p1 = points[i + 1]
+                    val midX = (p0.x + p1.x) * 0.5f
+                    val midY = (p0.y + p1.y) * 0.5f
+                    linePath.quadraticTo(p0.x, p0.y, midX, midY)
+                    fillPath.quadraticTo(p0.x, p0.y, midX, midY)
                 }
-                if (i == series.lastIndex) {
-                    fillPath.lineTo(x, mainChartH)
-                    fillPath.close()
-                }
+
+                val lastPt = points.last()
+                linePath.lineTo(lastPt.x, lastPt.y)
+                fillPath.lineTo(lastPt.x, lastPt.y)
+                fillPath.lineTo(lastPt.x, mainChartH)
+                fillPath.close()
             }
+
             if (chartMode == ChartMode.AREA) {
                 drawPath(
                     path = fillPath,
