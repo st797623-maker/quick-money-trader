@@ -6,6 +6,11 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -69,12 +74,18 @@ enum class ChartMode(val label: String) {
     AREA("Area")
 }
 
-enum class CandleTimeframe(val label: String, val tickStepSec: Int) {
-    S5("5s", 2),
-    S10("10s", 3),
-    M1("1m", 5),
-    M5("5m", 8),
-    H1("1h", 12)
+enum class CandleTimeframe(val label: String, val candleDurationMs: Long) {
+    S5("5s", 5_000L),
+    S10("10s", 10_000L),
+    M1("1m", 15_000L),
+    M5("5m", 25_000L),
+    H1("1h", 40_000L)
+}
+
+enum class DrawingTool(val label: String, val icon: String) {
+    NONE("Off", "🚫"),
+    TRENDLINE("Trend", "📐"),
+    HORIZ_LINE("Level", "➖")
 }
 
 data class CandleBar(
@@ -243,17 +254,17 @@ fun WelcomeSplashScreen(onSkip: () -> Unit) {
     }
 }
 
-private fun generateCandles(basePrice: Double, stepScale: Double): List<CandleBar> {
+private fun generateCandles(basePrice: Double, stepScale: Double, intervalMs: Long): List<CandleBar> {
     val list = mutableListOf<CandleBar>()
     var open = basePrice
     val now = System.currentTimeMillis()
     val count = 28
     for (i in 0 until count) {
-        val vol = (if (basePrice < 10) 0.0012 else 0.32) * stepScale
+        val vol = (if (basePrice < 10) 0.0009 else 0.22) * stepScale
         val close = max(0.01, open + Random.nextDouble(-vol, vol))
-        val high = max(open, close) + Random.nextDouble(0.0, vol * 0.7)
-        val low = max(0.01, min(open, close) - Random.nextDouble(0.0, vol * 0.7))
-        val ts = now - (count - i) * 8000L
+        val high = max(open, close) + Random.nextDouble(0.0, vol * 0.55)
+        val low = max(0.01, min(open, close) - Random.nextDouble(0.0, vol * 0.55))
+        val ts = now - (count - i) * intervalMs
         list.add(CandleBar(open = open, high = high, low = low, close = close, timestampMs = ts))
         open = close
     }
@@ -268,7 +279,6 @@ private fun formatPrice(value: Double, referencePrice: Double): String {
     }
 }
 
-// Floating P&L estimate for a running binary/digital trade based on current vs entry price
 private fun estimateFloatingPnl(trade: TradeItem, currentPrice: Double): Double {
     val diff = currentPrice - trade.entryPrice
     val isInProfit = if (trade.direction == "BUY") diff > 0.0 else diff < 0.0
@@ -309,11 +319,11 @@ fun QuotexTerminalScreen() {
 
     var chartMode by remember { mutableStateOf(ChartMode.CANDLE) }
     var selectedTimeframe by remember { mutableStateOf(CandleTimeframe.S5) }
-    var candleTick by remember { mutableIntStateOf(0) }
 
-    var showChartToolbar by remember { mutableStateOf(false) }
+    var showUnifiedMenu by remember { mutableStateOf(false) }
     var showAlligator by remember { mutableStateOf(true) }
     var showRsi by remember { mutableStateOf(true) }
+    var activeDrawingTool by remember { mutableStateOf(DrawingTool.NONE) }
     var showDepositDialog by remember { mutableStateOf(false) }
     var showTradesSheet by remember { mutableStateOf(false) }
     var showLiveMonitorPopup by remember { mutableStateOf(false) }
@@ -321,21 +331,25 @@ fun QuotexTerminalScreen() {
     val candles = remember(selectedPairIdx, selectedTimeframe) {
         val scale = when (selectedTimeframe) {
             CandleTimeframe.S5 -> 1.0
-            CandleTimeframe.S10 -> 1.25
-            CandleTimeframe.M1 -> 1.6
-            CandleTimeframe.M5 -> 2.1
-            CandleTimeframe.H1 -> 2.8
+            CandleTimeframe.S10 -> 1.2
+            CandleTimeframe.M1 -> 1.45
+            CandleTimeframe.M5 -> 1.8
+            CandleTimeframe.H1 -> 2.2
         }
         mutableStateListOf<CandleBar>().apply {
-            addAll(generateCandles(initialPrice, scale))
+            addAll(generateCandles(initialPrice, scale, selectedTimeframe.candleDurationMs))
         }
     }
+
+    // Smooth interpolated price & target price
+    var targetPrice by remember(selectedPairIdx) { mutableDoubleStateOf(initialPrice) }
+    var smoothPrice by remember(selectedPairIdx) { mutableDoubleStateOf(initialPrice) }
 
     val priceSeries = remember(selectedPairIdx) {
         mutableStateListOf<Double>().apply {
             var p = initialPrice
-            repeat(32) {
-                val step = if (initialPrice < 10) 0.0005 else 0.18
+            repeat(36) {
+                val step = if (initialPrice < 10) 0.00025 else 0.08
                 p = max(0.01, p + Random.nextDouble(-step, step))
                 add(p)
             }
@@ -348,90 +362,129 @@ fun QuotexTerminalScreen() {
     val pendingOrders = remember { mutableStateListOf<PendingOrderItem>() }
     var lastResultBanner by remember { mutableStateOf<String?>(null) }
 
-    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
-
-    LaunchedEffect(selectedPairIdx, selectedTimeframe) {
-        candleTick = 0
-        while (true) {
-            delay(1000L)
-            val prevPrice = priceSeries.lastOrNull() ?: initialPrice
-            val unitMove = if (initialPrice < 10) 0.00045 else 0.16
-            val nextPrice = max(0.01, prevPrice + Random.nextDouble(-unitMove, unitMove))
-            priceSeries.add(nextPrice)
-            if (priceSeries.size > 44) priceSeries.removeAt(0)
-
-            if (candles.isNotEmpty()) {
-                val lastBar = candles.last()
-                val updated = lastBar.copy(
-                    high = max(lastBar.high, nextPrice),
-                    low = min(lastBar.low, nextPrice),
-                    close = nextPrice
-                )
-                candles[candles.lastIndex] = updated
-
-                candleTick++
-                if (candleTick >= selectedTimeframe.tickStepSec) {
-                    candleTick = 0
-                    val newOpen = updated.close
-                    val newClose = max(0.01, newOpen + Random.nextDouble(-unitMove * 0.7, unitMove * 0.7))
-                    val newHigh = max(newOpen, newClose) + Random.nextDouble(0.0, unitMove * 0.5)
-                    val newLow = max(0.01, min(newOpen, newClose) - Random.nextDouble(0.0, unitMove * 0.5))
-                    candles.add(CandleBar(newOpen, newHigh, newLow, newClose, System.currentTimeMillis()))
-                    if (candles.size > 30) candles.removeAt(0)
-                }
-            }
-
-            val triggeredPending = pendingOrders.filter { po ->
-                po.pair == pairName && (
-                    (po.direction == "BUY" && nextPrice >= po.targetPrice) ||
-                    (po.direction == "SELL" && nextPrice <= po.targetPrice)
-                )
-            }
-            triggeredPending.forEach { po ->
-                pendingOrders.remove(po)
-                activeTrades.add(
-                    TradeItem(
-                        id = po.id,
-                        pair = po.pair,
-                        direction = po.direction,
-                        amount = po.amount,
-                        payoutPct = payoutPct,
-                        entryPrice = nextPrice,
-                        remainingSec = min(po.durationSec, 20),
-                        timeLabel = timeFmt.format(Date())
-                    )
-                )
-            }
-
-            val toClose = mutableListOf<TradeItem>()
-            for (i in activeTrades.indices) {
-                val tr = activeTrades[i]
-                if (tr.remainingSec <= 1) {
-                    val won = if (tr.direction == "BUY") nextPrice > tr.entryPrice else nextPrice < tr.entryPrice
-                    val totalReturn = if (won) tr.amount * (1.0 + tr.payoutPct / 100.0) else 0.0
-                    if (won) updateBalance(totalReturn)
-                    val finished = tr.copy(
-                        remainingSec = 0,
-                        isWon = won,
-                        returnAmount = totalReturn,
-                        timeLabel = timeFmt.format(Date())
-                    )
-                    toClose.add(tr)
-                    closedTrades.add(0, finished)
-                    lastResultBanner = if (won) {
-                        String.format(Locale.US, "%s WIN +$%.2f", tr.direction, totalReturn)
-                    } else {
-                        String.format(Locale.US, "%s LOSS -$%.2f", tr.direction, tr.amount)
-                    }
-                } else {
-                    activeTrades[i] = tr.copy(remainingSec = tr.remainingSec - 1)
-                }
-            }
-            activeTrades.removeAll(toClose)
+    LaunchedEffect(lastResultBanner) {
+        if (lastResultBanner != null) {
+            delay(3500L)
+            lastResultBanner = null
         }
     }
 
-    val currentPrice = priceSeries.lastOrNull() ?: initialPrice
+    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+
+    // 1. High-frequency smooth interpolation (~60fps) for fluid chart motion
+    LaunchedEffect(selectedPairIdx) {
+        while (true) {
+            withFrameNanos {
+                val diff = targetPrice - smoothPrice
+                smoothPrice += diff * 0.18
+                if (priceSeries.isNotEmpty()) {
+                    priceSeries[priceSeries.lastIndex] = smoothPrice
+                }
+                if (candles.isNotEmpty()) {
+                    val last = candles.last()
+                    candles[candles.lastIndex] = last.copy(
+                        high = max(last.high, smoothPrice),
+                        low = min(last.low, smoothPrice),
+                        close = smoothPrice
+                    )
+                }
+            }
+        }
+    }
+
+    // 2. Micro market ticks every 250ms + 1s trade countdown & candle interval check
+    LaunchedEffect(selectedPairIdx, selectedTimeframe) {
+        var candleStartMs = System.currentTimeMillis()
+        var secAccumulatorMs = 0L
+
+        while (true) {
+            val tickMs = 250L
+            delay(tickMs)
+            secAccumulatorMs += tickMs
+
+            val unitMove = if (initialPrice < 10) 0.00018 else 0.065
+            val drift = Random.nextDouble(-unitMove, unitMove)
+            targetPrice = max(0.01, targetPrice + drift)
+
+            // Append smooth point periodically so line/area scrolls naturally
+            if (secAccumulatorMs % 500L == 0L) {
+                priceSeries.add(smoothPrice)
+                if (priceSeries.size > 48) priceSeries.removeAt(0)
+            }
+
+            // Close current candle and open next candle based on selected timeframe
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - candleStartMs >= selectedTimeframe.candleDurationMs && candles.isNotEmpty()) {
+                candleStartMs = nowMs
+                val prevClose = candles.last().close
+                val nextBar = CandleBar(
+                    open = prevClose,
+                    high = max(prevClose, smoothPrice),
+                    low = min(prevClose, smoothPrice),
+                    close = smoothPrice,
+                    timestampMs = nowMs
+                )
+                candles.add(nextBar)
+                if (candles.size > 30) candles.removeAt(0)
+            }
+
+            // Every 1000ms: update active trade timers, pending orders & settlements
+            if (secAccumulatorMs >= 1000L) {
+                secAccumulatorMs = 0L
+                val evalPrice = targetPrice
+
+                val triggeredPending = pendingOrders.filter { po ->
+                    po.pair == pairName && (
+                        (po.direction == "BUY" && evalPrice >= po.targetPrice) ||
+                        (po.direction == "SELL" && evalPrice <= po.targetPrice)
+                    )
+                }
+                triggeredPending.forEach { po ->
+                    pendingOrders.remove(po)
+                    activeTrades.add(
+                        TradeItem(
+                            id = po.id,
+                            pair = po.pair,
+                            direction = po.direction,
+                            amount = po.amount,
+                            payoutPct = payoutPct,
+                            entryPrice = evalPrice,
+                            remainingSec = min(po.durationSec, 20),
+                            timeLabel = timeFmt.format(Date())
+                        )
+                    )
+                }
+
+                val toClose = mutableListOf<TradeItem>()
+                for (i in activeTrades.indices) {
+                    val tr = activeTrades[i]
+                    if (tr.remainingSec <= 1) {
+                        val won = if (tr.direction == "BUY") evalPrice > tr.entryPrice else evalPrice < tr.entryPrice
+                        val totalReturn = if (won) tr.amount * (1.0 + tr.payoutPct / 100.0) else 0.0
+                        if (won) updateBalance(totalReturn)
+                        val finished = tr.copy(
+                            remainingSec = 0,
+                            isWon = won,
+                            returnAmount = totalReturn,
+                            timeLabel = timeFmt.format(Date())
+                        )
+                        toClose.add(tr)
+                        closedTrades.add(0, finished)
+                        lastResultBanner = if (won) {
+                            String.format(Locale.US, "%s WIN +$%.2f", tr.direction, totalReturn)
+                        } else {
+                            String.format(Locale.US, "%s LOSS -$%.2f", tr.direction, tr.amount)
+                        }
+                    } else {
+                        activeTrades[i] = tr.copy(remainingSec = tr.remainingSec - 1)
+                    }
+                }
+                activeTrades.removeAll(toClose)
+            }
+        }
+    }
+
+    val currentPrice = smoothPrice
     val payoutAmount = investment * (1.0 + payoutPct / 100.0)
     val totalFloatingPnl = activeTrades.sumOf { estimateFloatingPnl(it, currentPrice) }
 
@@ -537,13 +590,14 @@ fun QuotexTerminalScreen() {
                         candles = candles,
                         showAlligator = showAlligator,
                         showRsi = showRsi,
+                        activeDrawingTool = activeDrawingTool,
                         activeTrades = activeTrades.filter { it.pair == pairName },
                         pendingOrders = pendingOrders.filter { it.pair == pairName },
                         currentPrice = currentPrice,
                         initialPrice = initialPrice
                     )
 
-                    // Top-left FX & Indicator chips
+                    // Top-left Single Corner Icon + Downward Expandable Panel
                     Column(
                         modifier = Modifier
                             .align(Alignment.TopStart)
@@ -556,21 +610,31 @@ fun QuotexTerminalScreen() {
                         ) {
                             Row(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(QxPanelBg.copy(alpha = 0.92f))
-                                    .border(1.dp, QxBorder, RoundedCornerShape(6.dp))
-                                    .clickable { showChartToolbar = !showChartToolbar }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (showUnifiedMenu) QxBlue else QxPanelBg.copy(alpha = 0.95f))
+                                    .border(1.dp, if (showUnifiedMenu) QxBlue else QxBorder, RoundedCornerShape(8.dp))
+                                    .clickable { showUnifiedMenu = !showUnifiedMenu }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Text("FX", color = QxYellow, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                Text(selectedTimeframe.label, color = Color.White, fontSize = 11.sp)
+                                Text("🎛️", fontSize = 12.sp)
+                                Text(
+                                    text = selectedTimeframe.label,
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = if (showUnifiedMenu) "▴" else "▾",
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    fontSize = 10.sp
+                                )
                             }
 
                             if (showAlligator) {
                                 Text(
-                                    text = "ALLIGATOR  10  8  3  ×",
+                                    text = "ALLIGATOR 10 8 3 ×",
                                     color = Color.White,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -583,68 +647,161 @@ fun QuotexTerminalScreen() {
                             }
                         }
 
-                        if (showChartToolbar) {
+                        AnimatedVisibility(
+                            visible = showUnifiedMenu,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically()
+                        ) {
                             Column(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(QxPanelBg)
-                                    .border(1.dp, QxBorder, RoundedCornerShape(8.dp))
-                                    .padding(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    .width(232.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(QxPanelBg.copy(alpha = 0.98f))
+                                    .border(1.dp, QxBorder, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    ChartMode.entries.forEach { mode ->
-                                        val active = mode == chartMode
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text("📊", fontSize = 11.sp)
                                         Text(
-                                            text = mode.label,
-                                            color = if (active) Color.White else QxTextMuted,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(5.dp))
-                                                .background(if (active) QxBlue else QxInputBg)
-                                                .clickable { chartMode = mode }
-                                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                                        )
-                                    }
-                                }
-
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    CandleTimeframe.entries.forEach { tf ->
-                                        val active = tf == selectedTimeframe
-                                        Text(
-                                            text = tf.label,
-                                            color = if (active) Color.White else QxTextMuted,
+                                            text = "INDICATORS & TYPE",
+                                            color = QxTextMuted,
                                             fontSize = 10.sp,
-                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(5.dp))
-                                                .background(if (active) QxBlue else QxInputBg)
-                                                .clickable { selectedTimeframe = tf }
-                                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                                            fontWeight = FontWeight.Bold
                                         )
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        SmallToggleChip(
+                                            modifier = Modifier.weight(1f),
+                                            icon = "🐊",
+                                            label = "Alligator",
+                                            active = showAlligator,
+                                            onClick = { showAlligator = !showAlligator }
+                                        )
+                                        SmallToggleChip(
+                                            modifier = Modifier.weight(1f),
+                                            icon = "📉",
+                                            label = "RSI 14",
+                                            active = showRsi,
+                                            onClick = { showRsi = !showRsi }
+                                        )
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        ChartMode.entries.forEach { mode ->
+                                            val modeIcon = when (mode) {
+                                                ChartMode.LINE -> "📈"
+                                                ChartMode.CANDLE -> "🕯️"
+                                                ChartMode.AREA -> "🌊"
+                                            }
+                                            SmallToggleChip(
+                                                modifier = Modifier.weight(1f),
+                                                icon = modeIcon,
+                                                label = mode.label,
+                                                active = chartMode == mode,
+                                                onClick = { chartMode = mode }
+                                            )
+                                        }
                                     }
                                 }
 
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text(
-                                        text = if (showAlligator) "Alligator: ON" else "Alligator: OFF",
-                                        color = if (showAlligator) QxGreen else QxTextMuted,
-                                        fontSize = 10.sp,
-                                        modifier = Modifier.clickable { showAlligator = !showAlligator }
-                                    )
-                                    Text(
-                                        text = if (showRsi) "RSI (14): ON" else "RSI (14): OFF",
-                                        color = if (showRsi) QxGreen else QxTextMuted,
-                                        fontSize = 10.sp,
-                                        modifier = Modifier.clickable { showRsi = !showRsi }
-                                    )
+                                HorizontalDivider(color = QxBorder, thickness = 1.dp)
+
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text("✏️", fontSize = 11.sp)
+                                        Text(
+                                            text = "DRAWING TOOLS",
+                                            color = QxTextMuted,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        DrawingTool.entries.forEach { tool ->
+                                            SmallToggleChip(
+                                                modifier = Modifier.weight(1f),
+                                                icon = tool.icon,
+                                                label = tool.label,
+                                                active = activeDrawingTool == tool,
+                                                onClick = { activeDrawingTool = tool }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(color = QxBorder, thickness = 1.dp)
+
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text("⏱️", fontSize = 11.sp)
+                                        Text(
+                                            text = "CHART TIMING",
+                                            color = QxTextMuted,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        CandleTimeframe.entries.forEach { tf ->
+                                            val active = selectedTimeframe == tf
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(if (active) QxBlue else QxInputBg)
+                                                    .border(
+                                                        1.dp,
+                                                        if (active) QxBlue else QxBorder,
+                                                        RoundedCornerShape(6.dp)
+                                                    )
+                                                    .clickable {
+                                                        selectedTimeframe = tf
+                                                        chartMode = ChartMode.CANDLE
+                                                    }
+                                                    .padding(vertical = 5.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = tf.label,
+                                                    color = if (active) Color.White else QxTextMuted,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // Small Live P&L + Timer Monitor Chip (Top-Right before price axis)
+                    // Small Live P&L + Timer Monitor Chip
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -695,7 +852,6 @@ fun QuotexTerminalScreen() {
                         }
                     }
 
-                    // Compact Live Active Trades Overlay Card when small icon is tapped
                     if (showLiveMonitorPopup) {
                         Column(
                             modifier = Modifier
@@ -783,7 +939,7 @@ fun QuotexTerminalScreen() {
                                 .size(34.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(QxPanelBg.copy(alpha = 0.9f))
-                                .clickable { showChartToolbar = !showChartToolbar },
+                                .clickable { showUnifiedMenu = !showUnifiedMenu },
                             contentAlignment = Alignment.Center
                         ) {
                             Text("•••", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -847,20 +1003,38 @@ fun QuotexTerminalScreen() {
                         )
                     }
 
-                    lastResultBanner?.let { banner ->
-                        Text(
-                            text = banner,
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(top = 38.dp)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(if (banner.contains("WIN")) QxGreen else QxRed)
-                                .clickable { lastResultBanner = null }
-                                .padding(horizontal = 14.dp, vertical = 5.dp)
-                        )
+                    AnimatedVisibility(
+                        visible = lastResultBanner != null,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 38.dp)
+                    ) {
+                        lastResultBanner?.let { banner ->
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(if (banner.contains("WIN")) QxGreen else QxRed)
+                                    .clickable { lastResultBanner = null }
+                                    .padding(horizontal = 14.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = banner,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                                Text(
+                                    text = "✕",
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1068,7 +1242,6 @@ fun QuotexTerminalScreen() {
                             onClick = {
                                 if (currentBalance >= investment && investment > 0.0) {
                                     updateBalance(-investment)
-                                    lastResultBanner = null
                                     val id = nextTradeId++
                                     if (pendingTrade) {
                                         val target = currentPrice * (1.0 + pendingOffsetPct / 100.0)
@@ -1118,7 +1291,6 @@ fun QuotexTerminalScreen() {
                             onClick = {
                                 if (currentBalance >= investment && investment > 0.0) {
                                     updateBalance(-investment)
-                                    lastResultBanner = null
                                     val id = nextTradeId++
                                     if (pendingTrade) {
                                         val target = currentPrice * (1.0 - pendingOffsetPct / 100.0)
@@ -1177,7 +1349,7 @@ fun QuotexTerminalScreen() {
                 ) {
                     Text("Help & Trading Rules", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     InfoCard("1. Live vs Demo Account", "Top bar se kisi bhi waqt Live aur Demo ($10,000) account ke beech switch karein.")
-                    InfoCard("2. Live P&L Icon", "Chart ke upar `⚡` icon par tap karke har active trade ka live profit/loss aur remaining time dekhein.")
+                    InfoCard("2. Chart Toolbox (🎛️)", "Corner icon tap karke Indicators, Drawing tools, aur Chart Timing ek hi dropdown mein dekhein.")
                     InfoCard("3. Pending Trade", "Pending Trade ON karne par order aapke set target price par pahunchte hi execute hota hai.")
                 }
             }
@@ -1338,6 +1510,35 @@ fun QuotexTerminalScreen() {
 }
 
 @Composable
+private fun SmallToggleChip(
+    modifier: Modifier = Modifier,
+    icon: String,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (active) QxBlue else QxInputBg)
+            .border(1.dp, if (active) QxBlue else QxBorder, RoundedCornerShape(6.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 6.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Text(text = icon, fontSize = 10.sp)
+        Text(
+            text = label,
+            color = if (active) Color.White else QxTextMuted,
+            fontSize = 10.sp,
+            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
 private fun InfoCard(title: String, body: String) {
     Column(
         modifier = Modifier
@@ -1463,6 +1664,7 @@ fun QuotexChartCanvas(
     candles: List<CandleBar>,
     showAlligator: Boolean,
     showRsi: Boolean,
+    activeDrawingTool: DrawingTool,
     activeTrades: List<TradeItem>,
     pendingOrders: List<PendingOrderItem>,
     currentPrice: Double,
@@ -1596,7 +1798,30 @@ fun QuotexChartCanvas(
                     brush = Brush.verticalGradient(listOf(QxBlue.copy(alpha = 0.35f), Color.Transparent))
                 )
             }
-            drawPath(linePath, QxBlue, style = Stroke(width = 3f))
+            drawPath(linePath, QxBlue, style = Stroke(width = 3f, cap = StrokeCap.Round))
+        }
+
+        when (activeDrawingTool) {
+            DrawingTool.TRENDLINE -> {
+                val pStart = series.firstOrNull() ?: currentPrice
+                val pEnd = series.lastOrNull() ?: currentPrice
+                drawLine(
+                    color = QxCyan,
+                    start = Offset(chartW * 0.12f, toY(pStart)),
+                    end = Offset(chartW * 0.92f, toY(pEnd)),
+                    strokeWidth = 2.5f
+                )
+            }
+            DrawingTool.HORIZ_LINE -> {
+                val levelY = toY((minVal + maxVal) * 0.5)
+                drawLine(
+                    color = QxYellow,
+                    start = Offset(0f, levelY),
+                    end = Offset(chartW, levelY),
+                    strokeWidth = 2f
+                )
+            }
+            DrawingTool.NONE -> Unit
         }
 
         if (showAlligator && series.size >= 5) {
@@ -1621,9 +1846,9 @@ fun QuotexChartCanvas(
                     lipsPath.lineTo(x, yLips)
                 }
             }
-            drawPath(jawPath, QxCyan, style = Stroke(width = 2.2f))
-            drawPath(teethPath, QxRed, style = Stroke(width = 2f))
-            drawPath(lipsPath, QxYellow, style = Stroke(width = 2f))
+            drawPath(jawPath, QxCyan, style = Stroke(width = 2.2f, cap = StrokeCap.Round))
+            drawPath(teethPath, QxRed, style = Stroke(width = 2f, cap = StrokeCap.Round))
+            drawPath(lipsPath, QxYellow, style = Stroke(width = 2f, cap = StrokeCap.Round))
         }
 
         pendingOrders.forEach { po ->
@@ -1688,7 +1913,7 @@ fun QuotexChartCanvas(
                 val ry = rsiTop + rsiH * (1f - (rsiVal / 100.0).toFloat().coerceIn(0.05f, 0.95f))
                 if (i == 0) rsiPath.moveTo(x, ry) else rsiPath.lineTo(x, ry)
             }
-            drawPath(rsiPath, QxGreen, style = Stroke(width = 2f))
+            drawPath(rsiPath, QxGreen, style = Stroke(width = 2f, cap = StrokeCap.Round))
         }
     }
 }
