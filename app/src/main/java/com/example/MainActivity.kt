@@ -1021,38 +1021,37 @@ fun QuotexTerminalScreen() {
                         )
                     }
 
-                    val bannerText = lastResultBanner
                     AnimatedVisibility(
-                        visible = bannerText != null,
+                        visible = lastResultBanner != null,
                         enter = fadeIn(),
                         exit = fadeOut(),
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .padding(top = 38.dp)
                     ) {
-                        if (bannerText != null) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .background(if (bannerText.contains("WIN")) QxGreen else QxRed)
-                                    .clickable { lastResultBanner = null }
-                                    .padding(horizontal = 14.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = bannerText,
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp
-                                )
-                                Text(
-                                    text = "✕",
-                                    color = Color.White.copy(alpha = 0.85f),
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 11.sp
-                                )
-                            }
+                        val currentBanner = lastResultBanner ?: ""
+                        val isWinBanner = currentBanner.contains("WIN")
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(if (isWinBanner) QxGreen else QxRed)
+                                .clickable { lastResultBanner = null }
+                                .padding(horizontal = 14.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = currentBanner,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                            Text(
+                                text = "✕",
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp
+                            )
                         }
                     }
                 }
