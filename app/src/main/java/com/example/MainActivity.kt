@@ -1021,26 +1021,27 @@ fun QuotexTerminalScreen() {
                         )
                     }
 
+                    val bannerText = lastResultBanner
                     AnimatedVisibility(
-                        visible = lastResultBanner != null,
+                        visible = bannerText != null,
                         enter = fadeIn(),
                         exit = fadeOut(),
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .padding(top = 38.dp)
                     ) {
-                        lastResultBanner?.let { banner ->
+                        if (bannerText != null) {
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(20.dp))
-                                    .background(if (banner.contains("WIN")) QxGreen else QxRed)
+                                    .background(if (bannerText.contains("WIN")) QxGreen else QxRed)
                                     .clickable { lastResultBanner = null }
                                     .padding(horizontal = 14.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    text = banner,
+                                    text = bannerText,
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 12.sp
