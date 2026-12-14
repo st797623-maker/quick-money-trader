@@ -84,12 +84,12 @@ enum class CandleTimeframe(
     val candleDurationMs: Long,
     val stepScale: Double
 ) {
-    S5("5s", 5_000L, 0.90),
-    S10("10s", 10_000L, 1.10),
-    S30("30s", 15_000L, 1.30),
-    M1("1m", 20_000L, 1.50),
-    M5("5m", 30_000L, 1.85),
-    H1("1h", 45_000L, 2.30)
+    S5("5s", 5_000L, 0.70),
+    S10("10s", 10_000L, 0.95),
+    S30("30s", 30_000L, 1.25),
+    M1("1m", 60_000L, 1.55),
+    M5("5m", 300_000L, 2.00),
+    H1("1h", 3_600_000L, 2.60)
 }
 
 enum class DrawingTool(val label: String, val icon: String) {
@@ -277,23 +277,23 @@ private fun generateCandles(
     timeframe: CandleTimeframe
 ): List<CandleBar> {
     val isSbi = pairLabel.startsWith("SBI")
-    val rng = Random(System.nanoTime() xor (pairLabel.hashCode().toLong() + timeframe.ordinal * 31L))
+    val rng = Random(System.nanoTime())
     val list = mutableListOf<CandleBar>()
-    var open = basePrice
+    val baseVol = if (isSbi) 0.72 else if (basePrice < 10) 0.0009 else 0.24
+    val vol = baseVol * timeframe.stepScale
+    var open = max(0.01, basePrice + rng.nextDouble(-vol * 3.0, vol * 3.0))
     val now = System.currentTimeMillis()
     val count = 28
-    var trend = if (isSbi) 0.22 else 0.05
+    var trend = rng.nextDouble(-0.65, 0.65) * (if (isSbi) 1.5 else 0.8)
 
     for (i in 0 until count) {
-        if (i % 5 == 0) {
-            trend = rng.nextDouble(-0.45, 0.45) * (if (isSbi) 1.5 else 0.7)
+        if (i % 4 == 0) {
+            trend = rng.nextDouble(-0.75, 0.75) * (if (isSbi) 1.6 else 0.9)
         }
-        val baseVol = if (isSbi) 0.72 else if (basePrice < 10) 0.0009 else 0.24
-        val vol = baseVol * timeframe.stepScale
-        val move = rng.nextDouble(-vol, vol) + trend * vol
+        val move = rng.nextDouble(-vol * 1.2, vol * 1.2) + trend * vol
         val close = max(0.01, open + move)
-        val high = max(open, close) + rng.nextDouble(0.05, 0.95) * vol
-        val low = max(0.01, min(open, close) - rng.nextDouble(0.05, 0.95) * vol)
+        val high = max(open, close) + rng.nextDouble(0.08, 1.15) * vol
+        val low = max(0.01, min(open, close) - rng.nextDouble(0.08, 1.15) * vol)
         val ts = now - (count - i) * timeframe.candleDurationMs
         list.add(CandleBar(open = open, high = high, low = low, close = close, timestampMs = ts))
         open = close
@@ -392,7 +392,7 @@ fun QuotexTerminalScreen() {
     var smoothPrice by remember(selectedPairIdx, selectedTimeframe) { mutableDoubleStateOf(startingPrice) }
 
     val priceSeries = remember(selectedPairIdx, selectedTimeframe) {
-        val rng = Random(System.nanoTime() xor (selectedPairIdx * 97L + selectedTimeframe.ordinal * 17L))
+        val rng = Random(System.nanoTime())
         mutableStateListOf<Double>().apply {
             var p = startingPrice
             repeat(36) { idx ->
@@ -443,16 +443,18 @@ fun QuotexTerminalScreen() {
         }
     }
 
-    // Dedicated continuous market price & candle generator (never paused by trade timers)
+    // Dedicated continuous market price & timeframe-synced candle generator
     LaunchedEffect(selectedPairIdx, selectedTimeframe) {
-        var candleStartMs = System.currentTimeMillis()
+        var elapsedInCandleMs = 0L
         var driftVelocity = if (isSbiSelected) 0.16 else 0.03
         var regimeBias = if (isSbiSelected) 0.24 else 0.04
         var tickStep = 0
+        val tickMs = 100L
 
         while (true) {
-            delay(100L)
+            delay(tickMs)
             tickStep++
+            elapsedInCandleMs += tickMs
 
             if (tickStep % (if (isSbiSelected) 18 else 28) == 0) {
                 regimeBias = Random.nextDouble(-0.55, 0.55) * (if (isSbiSelected) 1.4 else 0.75)
@@ -477,9 +479,9 @@ fun QuotexTerminalScreen() {
                 if (priceSeries.size > 64) priceSeries.removeAt(0)
             }
 
-            val nowMs = System.currentTimeMillis()
-            if (nowMs - candleStartMs >= selectedTimeframe.candleDurationMs && candles.isNotEmpty()) {
-                candleStartMs = nowMs
+            if (elapsedInCandleMs >= selectedTimeframe.candleDurationMs && candles.isNotEmpty()) {
+                elapsedInCandleMs = 0L
+                val nowMs = System.currentTimeMillis()
                 val prevClose = candles.last().close
                 val nextBar = CandleBar(
                     open = prevClose,
