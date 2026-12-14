@@ -100,12 +100,12 @@ enum class CandleTimeframe(
     val candleDurationMs: Long,
     val stepScale: Double
 ) {
-    S5("5s", 5_000L, 0.70),
-    S10("10s", 10_000L, 0.95),
-    S30("30s", 30_000L, 1.25),
-    M1("1m", 60_000L, 1.55),
+    S5("5s", 5_000L, 0.85),
+    S10("10s", 10_000L, 1.05),
+    S30("30s", 30_000L, 1.30),
+    M1("1m", 60_000L, 1.60),
     M5("5m", 300_000L, 2.00),
-    H1("1h", 3_600_000L, 2.60)
+    H1("1h", 3_600_000L, 2.50)
 }
 
 enum class DrawingTool(val label: String, val icon: String) {
@@ -508,21 +508,23 @@ private fun generateCandles(
 ): List<CandleBar> {
     val rng = Random(System.nanoTime())
     val list = mutableListOf<CandleBar>()
-    val baseVol = if (basePrice < 10.0) 0.0008 else max(0.05, basePrice * 0.0003)
-    val vol = baseVol * timeframe.stepScale
-    var open = max(0.00001, basePrice + rng.nextDouble(-vol * 2.5, vol * 2.5))
+    val unitMove = (if (basePrice < 10.0) 0.00075 else max(0.08, basePrice * 0.00045)) *
+        timeframe.stepScale
+    var open = max(0.00001, basePrice + rng.nextDouble(-unitMove * 2.5, unitMove * 2.5))
     val now = System.currentTimeMillis()
     val count = 28
-    var trend = rng.nextDouble(-0.6, 0.6)
+    var wavePhase = rng.nextDouble(0.0, 6.28)
+    var momentum = rng.nextDouble(-1.0, 1.0)
 
     for (i in 0 until count) {
-        if (i % 4 == 0) {
-            trend = rng.nextDouble(-0.7, 0.7)
+        wavePhase += 0.55
+        if (i % 3 == 0) {
+            momentum = (momentum * 0.4 + rng.nextDouble(-1.2, 1.2)).coerceIn(-1.5, 1.5)
         }
-        val move = rng.nextDouble(-vol * 1.1, vol * 1.1) + trend * vol
-        val close = max(0.00001, open + move)
-        val high = max(open, close) + rng.nextDouble(0.08, 1.1) * vol
-        val low = max(0.00001, min(open, close) - rng.nextDouble(0.08, 1.1) * vol)
+        val swing = sin(wavePhase) * unitMove * 0.75 + momentum * unitMove * 0.65 + rng.nextDouble(-unitMove * 0.9, unitMove * 0.9)
+        val close = max(0.00001, open + swing)
+        val high = max(open, close) + rng.nextDouble(0.15, 1.35) * unitMove
+        val low = max(0.00001, min(open, close) - rng.nextDouble(0.15, 1.35) * unitMove)
         val ts = now - (count - i) * timeframe.candleDurationMs
         list.add(CandleBar(open = open, high = high, low = low, close = close, timestampMs = ts))
         open = close
@@ -538,8 +540,10 @@ private fun formatPrice(value: Double, referencePrice: Double): String {
     }
 }
 
+// Decreases downward from full candle duration -> 00:00 as the candle progresses
 private fun formatCandleCountdown(remainingMs: Long): String {
-    val totalSec = max(0L, (remainingMs + 999L) / 1000L)
+    val safeRemainingMs = max(0L, remainingMs)
+    val totalSec = if (safeRemainingMs == 0L) 0L else max(1L, (safeRemainingMs + 999L) / 1000L)
     val hrs = totalSec / 3600L
     val mins = (totalSec % 3600L) / 60L
     val secs = totalSec % 60L
@@ -568,7 +572,6 @@ fun QuotexTerminalScreen() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
 
-    // Sirf wahi currency pairs jinka live Frankfurter API rate milta hai
     val liveForexPairs = remember {
         listOf(
             MarketAssetItem("EUR/USD", DEFAULT_PAYOUT_MARGIN_PCT, 1.08450, isCrypto = false, forexBase = "EUR", forexTarget = "USD"),
@@ -587,7 +590,6 @@ fun QuotexTerminalScreen() {
         )
     }
 
-    // Sirf wahi cryptos jinka live CoinGecko / Binance API rate milta hai
     val liveCryptoPairs = remember {
         listOf(
             MarketAssetItem("BTC/USD", DEFAULT_PAYOUT_MARGIN_PCT, 96420.50, isCrypto = true, coinGeckoId = "bitcoin", binanceSymbol = "BTCUSDT"),
@@ -603,7 +605,6 @@ fun QuotexTerminalScreen() {
     val liveMarketPrices = remember { mutableStateMapOf<String, Double>() }
     var apiSyncedOnce by remember { mutableStateOf(false) }
 
-    // Fetch live rates for all forex + crypto pairs continuously
     LaunchedEffect(Unit) {
         while (true) {
             val forexFetched = fetchForexRatesBatch(liveForexPairs)
@@ -617,7 +618,6 @@ fun QuotexTerminalScreen() {
         }
     }
 
-    // Filter to only pairs/cryptos that have a live API rate once synced
     val availableForex = remember(apiSyncedOnce, liveMarketPrices.size) {
         if (!apiSyncedOnce) liveForexPairs
         else liveForexPairs.filter { liveMarketPrices.containsKey(it.label) }
@@ -685,18 +685,24 @@ fun QuotexTerminalScreen() {
 
     var targetPrice by remember(pairName, selectedTimeframe) { mutableDoubleStateOf(startingPrice) }
     var smoothPrice by remember(pairName, selectedTimeframe) { mutableDoubleStateOf(startingPrice) }
+
+    // Decreasing countdown remaining time for the active candle (starts at full duration -> counts down to 0)
     var remainingCandleMs by remember(pairName, selectedTimeframe) {
-        mutableLongStateOf(selectedTimeframe.candleDurationMs)
+        val dur = selectedTimeframe.candleDurationMs
+        val now = System.currentTimeMillis()
+        val rem = dur - (now % dur)
+        mutableLongStateOf(if (rem <= 0L) dur else rem)
     }
 
     val priceSeries = remember(pairName, selectedTimeframe) {
         val rng = Random(System.nanoTime())
         mutableStateListOf<Double>().apply {
             var p = startingPrice
-            repeat(36) {
-                val step = (if (initialPrice < 10) 0.00025 else max(0.02, initialPrice * 0.00012)) *
+            repeat(36) { idx ->
+                val step = (if (initialPrice < 10) 0.00055 else max(0.06, initialPrice * 0.00032)) *
                     selectedTimeframe.stepScale
-                p = max(0.00001, p + rng.nextDouble(-step, step))
+                val wave = sin(idx * 0.45) * step * 0.65
+                p = max(0.00001, p + rng.nextDouble(-step, step) + wave)
                 add(p)
             }
         }
@@ -707,11 +713,11 @@ fun QuotexTerminalScreen() {
         if (latestApiRateForActivePair != null && latestApiRateForActivePair > 0.0) {
             val prevTarget = targetPrice
             val jumpRatio = abs(latestApiRateForActivePair - prevTarget) / max(0.0001, prevTarget)
-            targetPrice = latestApiRateForActivePair
-            if (jumpRatio > 0.015 && candles.isNotEmpty()) {
+            if (jumpRatio > 0.025 && candles.isNotEmpty()) {
                 val refreshed = generateCandles(latestApiRateForActivePair, selectedTimeframe)
                 candles.clear()
                 candles.addAll(refreshed)
+                targetPrice = latestApiRateForActivePair
                 smoothPrice = latestApiRateForActivePair
                 priceSeries.clear()
                 repeat(36) { priceSeries.add(latestApiRateForActivePair) }
@@ -786,7 +792,7 @@ fun QuotexTerminalScreen() {
         while (true) {
             withFrameNanos {
                 val diff = targetPrice - smoothPrice
-                val nextSmooth = smoothPrice + diff * 0.24f
+                val nextSmooth = smoothPrice + diff * 0.36f
                 smoothPrice = nextSmooth
                 if (priceSeries.isNotEmpty()) {
                     priceSeries[priceSeries.lastIndex] = nextSmooth
@@ -803,32 +809,60 @@ fun QuotexTerminalScreen() {
         }
     }
 
-    // Timeframe-synced candle & live price stream
-    LaunchedEffect(pairName, selectedTimeframe, latestApiRateForActivePair) {
-        var elapsedInCandleMs = 0L
+    // Active candle timer counting down (full -> 0) + new candle roll on completion
+    LaunchedEffect(pairName, selectedTimeframe) {
+        val durationMs = selectedTimeframe.candleDurationMs
         val tickMs = 100L
-        remainingCandleMs = selectedTimeframe.candleDurationMs
+        var tickIndex = 0
+        var velocity = 0.0
+        var waveBias = Random.nextDouble(-0.8, 0.8)
+        var currentSlotId = System.currentTimeMillis() / durationMs
 
         while (true) {
             delay(tickMs)
-            elapsedInCandleMs += tickMs
-            remainingCandleMs = max(0L, selectedTimeframe.candleDurationMs - elapsedInCandleMs)
+            tickIndex++
+
+            val nowMs = System.currentTimeMillis()
+            val slotId = nowMs / durationMs
+            val remInSlot = durationMs - (nowMs % durationMs)
+            remainingCandleMs = if (remInSlot <= 0L) durationMs else remInSlot
 
             val anchorRate = latestApiRateForActivePair ?: initialPrice
-            val jitter = (if (anchorRate < 10.0) 0.00004 else anchorRate * 0.00008) *
-                sin((elapsedInCandleMs / 100.0) * 0.45)
-            val updatedTarget = max(0.00001, anchorRate + jitter)
+            val maxBand = max(0.0025, anchorRate * 0.0032)
+
+            if (tickIndex % 16 == 0) {
+                waveBias = (waveBias * 0.35 + Random.nextDouble(-1.25, 1.25)).coerceIn(-1.6, 1.6)
+            }
+
+            val unitStep = (if (anchorRate < 10.0) 0.00024 else max(0.035, anchorRate * 0.00018)) *
+                selectedTimeframe.stepScale
+            val impulse = if (tickIndex % 9 == 0) {
+                Random.nextDouble(-unitStep * 2.4, unitStep * 2.4)
+            } else {
+                0.0
+            }
+            val harmonic = sin(tickIndex * 0.34) * unitStep * 0.85
+            val meanRevert = (anchorRate - targetPrice) * 0.045
+
+            val rawStep = Random.nextDouble(-unitStep * 1.15, unitStep * 1.15) +
+                (waveBias * unitStep * 0.55) + harmonic + impulse + meanRevert
+
+            velocity = (velocity * 0.78 + rawStep).coerceIn(-unitStep * 3.0, unitStep * 3.0)
+            val updatedTarget = max(
+                0.00001,
+                (targetPrice + velocity).coerceIn(anchorRate - maxBand, anchorRate + maxBand)
+            )
             targetPrice = updatedTarget
 
-            if ((elapsedInCandleMs / 100L).toInt() % 2 == 0) {
+            if (tickIndex % 2 == 0) {
                 priceSeries.add(updatedTarget)
                 if (priceSeries.size > 64) priceSeries.removeAt(0)
             }
 
-            if (elapsedInCandleMs >= selectedTimeframe.candleDurationMs && candles.isNotEmpty()) {
-                elapsedInCandleMs = 0L
-                remainingCandleMs = selectedTimeframe.candleDurationMs
-                val nowMs = System.currentTimeMillis()
+            // When a candle slot finishes (countdown reaches 0), open the next candle and reset countdown
+            if (slotId != currentSlotId && candles.isNotEmpty()) {
+                currentSlotId = slotId
+                remainingCandleMs = durationMs
                 val prevClose = candles.last().close
                 val nextBar = CandleBar(
                     open = prevClose,
@@ -2323,12 +2357,12 @@ fun QuotexChartCanvas(
 
     val animatedMin by animateFloatAsState(
         targetValue = rawMin.toFloat(),
-        animationSpec = tween(durationMillis = 220),
+        animationSpec = tween(durationMillis = 160),
         label = "chartMinScale"
     )
     val animatedMax by animateFloatAsState(
         targetValue = rawMax.toFloat(),
-        animationSpec = tween(durationMillis = 220),
+        animationSpec = tween(durationMillis = 160),
         label = "chartMaxScale"
     )
 
@@ -2343,7 +2377,7 @@ fun QuotexChartCanvas(
 
         val minVal = animatedMin.toDouble()
         val maxVal = animatedMax.toDouble()
-        val span = max(0.0001, maxVal - minVal)
+        val span = max(0.00001, maxVal - minVal)
 
         fun toY(v: Double): Float {
             val norm = ((v - minVal) / span).toFloat().coerceIn(0f, 1f)
