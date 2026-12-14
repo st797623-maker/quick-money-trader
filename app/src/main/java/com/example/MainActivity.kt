@@ -1,5 +1,6 @@
 package com.example.quickmoneytrader
 
+import android.content.Context
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.os.Bundle
@@ -43,12 +44,14 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -77,6 +80,14 @@ private val QxTextMuted = Color(0xFF8B95AC)
 
 private const val TRADER_WIN_PROBABILITY = 0.30
 private const val DEFAULT_PAYOUT_MARGIN_PCT = 82
+private const val PREFS_NAME = "quick_money_trader_prefs"
+private const val KEY_ACTIVE_TRADES = "active_trades_json"
+private const val KEY_CLOSED_TRADES = "closed_trades_json"
+private const val KEY_PENDING_ORDERS = "pending_orders_json"
+private const val KEY_LIVE_BALANCE = "live_balance"
+private const val KEY_DEMO_BALANCE = "demo_balance"
+private const val KEY_IS_LIVE = "is_live_account"
+private const val KEY_SELECTED_ASSET_IDX = "selected_asset_idx"
 
 enum class ChartMode(val label: String) {
     CANDLE("Candle"),
@@ -113,8 +124,10 @@ private enum class CornerDropdown {
 data class MarketAssetItem(
     val label: String,
     val payoutPct: Int,
-    val defaultPrice: Double,
+    val fallbackPrice: Double,
     val isCrypto: Boolean = false,
+    val forexBase: String? = null,
+    val forexTarget: String? = null,
     val coinGeckoId: String? = null,
     val binanceSymbol: String? = null
 )
@@ -138,7 +151,39 @@ data class TradeItem(
     val isWon: Boolean? = null,
     val returnAmount: Double = 0.0,
     val timeLabel: String = ""
-)
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("pair", pair)
+        put("direction", direction)
+        put("amount", amount)
+        put("payoutPct", payoutPct)
+        put("entryPrice", entryPrice)
+        put("remainingSec", remainingSec)
+        if (isWon != null) put("isWon", isWon)
+        put("returnAmount", returnAmount)
+        put("timeLabel", timeLabel)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): TradeItem? {
+            val pair = obj.optString("pair").takeIf { it.isNotBlank() } ?: return null
+            val direction = obj.optString("direction").takeIf { it.isNotBlank() } ?: return null
+            return TradeItem(
+                id = obj.optInt("id", 1),
+                pair = pair,
+                direction = direction,
+                amount = obj.optDouble("amount", 10.0),
+                payoutPct = obj.optInt("payoutPct", DEFAULT_PAYOUT_MARGIN_PCT),
+                entryPrice = obj.optDouble("entryPrice", 1.0),
+                remainingSec = max(1, obj.optInt("remainingSec", 15)),
+                isWon = if (obj.has("isWon")) obj.optBoolean("isWon") else null,
+                returnAmount = obj.optDouble("returnAmount", 0.0),
+                timeLabel = obj.optString("timeLabel", "")
+            )
+        }
+    }
+}
 
 data class PendingOrderItem(
     val id: Int,
@@ -147,7 +192,31 @@ data class PendingOrderItem(
     val amount: Double,
     val targetPrice: Double,
     val durationSec: Int
-)
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("pair", pair)
+        put("direction", direction)
+        put("amount", amount)
+        put("targetPrice", targetPrice)
+        put("durationSec", durationSec)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): PendingOrderItem? {
+            val pair = obj.optString("pair").takeIf { it.isNotBlank() } ?: return null
+            val direction = obj.optString("direction").takeIf { it.isNotBlank() } ?: return null
+            return PendingOrderItem(
+                id = obj.optInt("id", 1),
+                pair = pair,
+                direction = direction,
+                amount = obj.optDouble("amount", 10.0),
+                targetPrice = obj.optDouble("targetPrice", 1.0),
+                durationSec = obj.optInt("durationSec", 60)
+            )
+        }
+    }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -276,7 +345,7 @@ fun WelcomeSplashScreen(onSkip: () -> Unit) {
             )
 
             Text(
-                text = "Loading market terminal...",
+                text = "Loading live API market terminal...",
                 color = QxTextMuted,
                 fontSize = 12.sp,
                 modifier = Modifier.alpha(pulseAlpha)
@@ -285,27 +354,39 @@ fun WelcomeSplashScreen(onSkip: () -> Unit) {
     }
 }
 
-private suspend fun fetchForexRate(base: String, target: String): Double? {
+private suspend fun fetchForexRatesBatch(forexAssets: List<MarketAssetItem>): Map<String, Double> {
     return withContext(Dispatchers.IO) {
-        try {
-            val cleanBase = base.trim().uppercase(Locale.US)
-            val cleanTarget = target.trim().uppercase(Locale.US)
-            if (cleanBase == cleanTarget) return@withContext 1.0
-            val url = "https://api.frankfurter.dev/v1/latest?base=$cleanBase&symbols=$cleanTarget"
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 8000
+        val result = mutableMapOf<String, Double>()
+        val validForex = forexAssets.filter { !it.forexBase.isNullOrBlank() && !it.forexTarget.isNullOrBlank() }
+        val byBase = validForex.groupBy { it.forexBase!!.uppercase(Locale.US) }
+
+        byBase.forEach { (base, listForBase) ->
+            val targets = listForBase.map { it.forexTarget!!.uppercase(Locale.US) }.distinct()
+            try {
+                val url = "https://api.frankfurter.dev/v1/latest?base=$base&symbols=${targets.joinToString(",")}"
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val ratesObj = JSONObject(body).optJSONObject("rates")
+                    if (ratesObj != null) {
+                        listForBase.forEach { asset ->
+                            val t = asset.forexTarget!!.uppercase(Locale.US)
+                            val rate = if (base == t) 1.0 else ratesObj.optDouble(t)
+                            if (!rate.isNaN() && rate > 0.0) {
+                                result[asset.label] = rate
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Skip if network/API fails
             }
-            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                JSONObject(body).optJSONObject("rates")?.optDouble(cleanTarget)?.takeIf { !it.isNaN() && it > 0.0 }
-            } else {
-                null
-            }
-        } catch (_: Exception) {
-            null
         }
+        result
     }
 }
 
@@ -338,7 +419,6 @@ private suspend fun fetchAllCryptoUsdPrices(cryptoAssets: List<MarketAssetItem>)
             }
         }
 
-        // Binance public market ticker fallback for any coin not returned above
         cryptoAssets.forEach { asset ->
             if (!result.containsKey(asset.label) && asset.binanceSymbol != null) {
                 try {
@@ -365,48 +445,84 @@ private suspend fun fetchAllCryptoUsdPrices(cryptoAssets: List<MarketAssetItem>)
     }
 }
 
-private suspend fun fetchMarketRateForAsset(
-    asset: MarketAssetItem,
-    cachedCryptoPrices: Map<String, Double>
-): Double? {
-    if (asset.isCrypto) {
-        cachedCryptoPrices[asset.label]?.let { return it }
-        return fetchAllCryptoUsdPrices(listOf(asset))[asset.label]
+private fun persistTradingState(
+    context: Context,
+    activeTrades: List<TradeItem>,
+    closedTrades: List<TradeItem>,
+    pendingOrders: List<PendingOrderItem>,
+    liveBalance: Double,
+    demoBalance: Double,
+    isLiveAccount: Boolean,
+    selectedAssetIdx: Int
+) {
+    val activeArr = JSONArray().apply { activeTrades.forEach { put(it.toJson()) } }
+    val closedArr = JSONArray().apply { closedTrades.take(100).forEach { put(it.toJson()) } }
+    val pendingArr = JSONArray().apply { pendingOrders.forEach { put(it.toJson()) } }
+
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_ACTIVE_TRADES, activeArr.toString())
+        .putString(KEY_CLOSED_TRADES, closedArr.toString())
+        .putString(KEY_PENDING_ORDERS, pendingArr.toString())
+        .putFloat(KEY_LIVE_BALANCE, liveBalance.toFloat())
+        .putFloat(KEY_DEMO_BALANCE, demoBalance.toFloat())
+        .putBoolean(KEY_IS_LIVE, isLiveAccount)
+        .putInt(KEY_SELECTED_ASSET_IDX, selectedAssetIdx)
+        .apply()
+}
+
+private fun loadSavedTrades(context: Context, key: String): List<TradeItem> {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(key, null) ?: return emptyList()
+    return try {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                TradeItem.fromJson(obj)?.let { add(it) }
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
     }
-    if (asset.label.contains("(OTC)", ignoreCase = true) || asset.label.startsWith("SBI", ignoreCase = true)) {
-        return null
+}
+
+private fun loadSavedPendingOrders(context: Context): List<PendingOrderItem> {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_PENDING_ORDERS, null) ?: return emptyList()
+    return try {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                PendingOrderItem.fromJson(obj)?.let { add(it) }
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
     }
-    val codePart = asset.label.substringBefore(" ").trim()
-    val parts = codePart.split("/")
-    if (parts.size == 2) {
-        return fetchForexRate(parts[0], parts[1])
-    }
-    return null
 }
 
 private fun generateCandles(
-    pairLabel: String,
     basePrice: Double,
     timeframe: CandleTimeframe
 ): List<CandleBar> {
-    val isSbi = pairLabel.startsWith("SBI")
     val rng = Random(System.nanoTime())
     val list = mutableListOf<CandleBar>()
-    val baseVol = if (isSbi) 0.72 else if (basePrice < 10) 0.0009 else 0.24
+    val baseVol = if (basePrice < 10.0) 0.0008 else max(0.05, basePrice * 0.0003)
     val vol = baseVol * timeframe.stepScale
-    var open = max(0.01, basePrice + rng.nextDouble(-vol * 3.0, vol * 3.0))
+    var open = max(0.00001, basePrice + rng.nextDouble(-vol * 2.5, vol * 2.5))
     val now = System.currentTimeMillis()
     val count = 28
-    var trend = rng.nextDouble(-0.65, 0.65) * (if (isSbi) 1.5 else 0.8)
+    var trend = rng.nextDouble(-0.6, 0.6)
 
     for (i in 0 until count) {
         if (i % 4 == 0) {
-            trend = rng.nextDouble(-0.75, 0.75) * (if (isSbi) 1.6 else 0.9)
+            trend = rng.nextDouble(-0.7, 0.7)
         }
-        val move = rng.nextDouble(-vol * 1.2, vol * 1.2) + trend * vol
-        val close = max(0.01, open + move)
-        val high = max(open, close) + rng.nextDouble(0.08, 1.15) * vol
-        val low = max(0.01, min(open, close) - rng.nextDouble(0.08, 1.15) * vol)
+        val move = rng.nextDouble(-vol * 1.1, vol * 1.1) + trend * vol
+        val close = max(0.00001, open + move)
+        val high = max(open, close) + rng.nextDouble(0.08, 1.1) * vol
+        val low = max(0.00001, min(open, close) - rng.nextDouble(0.08, 1.1) * vol)
         val ts = now - (count - i) * timeframe.candleDurationMs
         list.add(CandleBar(open = open, high = high, low = low, close = close, timestampMs = ts))
         open = close
@@ -449,28 +565,30 @@ private fun estimateLiveTradePayout(trade: TradeItem, currentPrice: Double): Dou
 
 @Composable
 fun QuotexTerminalScreen() {
-    val forexAndAssets = remember {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+
+    // Sirf wahi currency pairs jinka live Frankfurter API rate milta hai
+    val liveForexPairs = remember {
         listOf(
-            MarketAssetItem("USD/NGN (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 1379.15, isCrypto = false),
-            MarketAssetItem("SBI (NSE)", DEFAULT_PAYOUT_MARGIN_PCT, 1141.00, isCrypto = false),
-            MarketAssetItem("EUR/USD", DEFAULT_PAYOUT_MARGIN_PCT, 1.08450, isCrypto = false),
-            MarketAssetItem("GBP/USD", DEFAULT_PAYOUT_MARGIN_PCT, 1.26840, isCrypto = false),
-            MarketAssetItem("USD/JPY", DEFAULT_PAYOUT_MARGIN_PCT, 154.62, isCrypto = false),
-            MarketAssetItem("AUD/USD", DEFAULT_PAYOUT_MARGIN_PCT, 0.65420, isCrypto = false),
-            MarketAssetItem("USD/CAD", DEFAULT_PAYOUT_MARGIN_PCT, 1.39480, isCrypto = false),
-            MarketAssetItem("USD/CHF", DEFAULT_PAYOUT_MARGIN_PCT, 0.88190, isCrypto = false),
-            MarketAssetItem("EUR/JPY", DEFAULT_PAYOUT_MARGIN_PCT, 167.74, isCrypto = false),
-            MarketAssetItem("GBP/JPY", DEFAULT_PAYOUT_MARGIN_PCT, 196.18, isCrypto = false),
-            MarketAssetItem("EUR/GBP", DEFAULT_PAYOUT_MARGIN_PCT, 0.85490, isCrypto = false),
-            MarketAssetItem("AUD/JPY", DEFAULT_PAYOUT_MARGIN_PCT, 101.15, isCrypto = false),
-            MarketAssetItem("NZD/USD", DEFAULT_PAYOUT_MARGIN_PCT, 0.59120, isCrypto = false),
-            MarketAssetItem("USD/INR", DEFAULT_PAYOUT_MARGIN_PCT, 84.45, isCrypto = false),
-            MarketAssetItem("EUR/AUD", DEFAULT_PAYOUT_MARGIN_PCT, 1.65780, isCrypto = false),
-            MarketAssetItem("GOLD (OTC)", DEFAULT_PAYOUT_MARGIN_PCT, 2654.80, isCrypto = false)
+            MarketAssetItem("EUR/USD", DEFAULT_PAYOUT_MARGIN_PCT, 1.08450, isCrypto = false, forexBase = "EUR", forexTarget = "USD"),
+            MarketAssetItem("GBP/USD", DEFAULT_PAYOUT_MARGIN_PCT, 1.26840, isCrypto = false, forexBase = "GBP", forexTarget = "USD"),
+            MarketAssetItem("USD/JPY", DEFAULT_PAYOUT_MARGIN_PCT, 154.62, isCrypto = false, forexBase = "USD", forexTarget = "JPY"),
+            MarketAssetItem("AUD/USD", DEFAULT_PAYOUT_MARGIN_PCT, 0.65420, isCrypto = false, forexBase = "AUD", forexTarget = "USD"),
+            MarketAssetItem("USD/CAD", DEFAULT_PAYOUT_MARGIN_PCT, 1.39480, isCrypto = false, forexBase = "USD", forexTarget = "CAD"),
+            MarketAssetItem("USD/CHF", DEFAULT_PAYOUT_MARGIN_PCT, 0.88190, isCrypto = false, forexBase = "USD", forexTarget = "CHF"),
+            MarketAssetItem("EUR/JPY", DEFAULT_PAYOUT_MARGIN_PCT, 167.74, isCrypto = false, forexBase = "EUR", forexTarget = "JPY"),
+            MarketAssetItem("GBP/JPY", DEFAULT_PAYOUT_MARGIN_PCT, 196.18, isCrypto = false, forexBase = "GBP", forexTarget = "JPY"),
+            MarketAssetItem("EUR/GBP", DEFAULT_PAYOUT_MARGIN_PCT, 0.85490, isCrypto = false, forexBase = "EUR", forexTarget = "GBP"),
+            MarketAssetItem("AUD/JPY", DEFAULT_PAYOUT_MARGIN_PCT, 101.15, isCrypto = false, forexBase = "AUD", forexTarget = "JPY"),
+            MarketAssetItem("NZD/USD", DEFAULT_PAYOUT_MARGIN_PCT, 0.59120, isCrypto = false, forexBase = "NZD", forexTarget = "USD"),
+            MarketAssetItem("USD/INR", DEFAULT_PAYOUT_MARGIN_PCT, 84.45, isCrypto = false, forexBase = "USD", forexTarget = "INR"),
+            MarketAssetItem("EUR/AUD", DEFAULT_PAYOUT_MARGIN_PCT, 1.65780, isCrypto = false, forexBase = "EUR", forexTarget = "AUD")
         )
     }
 
-    val cryptoAssets = remember {
+    // Sirf wahi cryptos jinka live CoinGecko / Binance API rate milta hai
+    val liveCryptoPairs = remember {
         listOf(
             MarketAssetItem("BTC/USD", DEFAULT_PAYOUT_MARGIN_PCT, 96420.50, isCrypto = true, coinGeckoId = "bitcoin", binanceSymbol = "BTCUSDT"),
             MarketAssetItem("ETH/USD", DEFAULT_PAYOUT_MARGIN_PCT, 3250.00, isCrypto = true, coinGeckoId = "ethereum", binanceSymbol = "ETHUSDT"),
@@ -482,36 +600,60 @@ fun QuotexTerminalScreen() {
         )
     }
 
-    val allAssets = remember { forexAndAssets + cryptoAssets }
+    val liveMarketPrices = remember { mutableStateMapOf<String, Double>() }
+    var apiSyncedOnce by remember { mutableStateOf(false) }
 
-    var selectedAssetIdx by remember { mutableIntStateOf(0) }
-    val selectedAsset = allAssets[selectedAssetIdx]
-    val pairName = selectedAsset.label
-    val payoutPct = selectedAsset.payoutPct
-    val initialPrice = selectedAsset.defaultPrice
-    val isSbiSelected = pairName.startsWith("SBI")
-
-    val liveCryptoPrices = remember { mutableStateMapOf<String, Double>() }
-
+    // Fetch live rates for all forex + crypto pairs continuously
     LaunchedEffect(Unit) {
         while (true) {
-            val fetched = fetchAllCryptoUsdPrices(cryptoAssets)
-            if (fetched.isNotEmpty()) {
-                liveCryptoPrices.putAll(fetched)
+            val forexFetched = fetchForexRatesBatch(liveForexPairs)
+            val cryptoFetched = fetchAllCryptoUsdPrices(liveCryptoPairs)
+            val combined = forexFetched + cryptoFetched
+            if (combined.isNotEmpty()) {
+                liveMarketPrices.putAll(combined)
+                apiSyncedOnce = true
             }
-            delay(20_000L)
+            delay(12_000L)
         }
     }
 
-    var isLiveAccount by remember { mutableStateOf(true) }
-    var liveBalance by remember { mutableDoubleStateOf(0.00) }
-    var demoBalance by remember { mutableDoubleStateOf(10000.00) }
-    val currentBalance = if (isLiveAccount) liveBalance else demoBalance
-
-    fun updateBalance(delta: Double) {
-        if (isLiveAccount) liveBalance = max(0.0, liveBalance + delta)
-        else demoBalance = max(0.0, demoBalance + delta)
+    // Filter to only pairs/cryptos that have a live API rate once synced
+    val availableForex = remember(apiSyncedOnce, liveMarketPrices.size) {
+        if (!apiSyncedOnce) liveForexPairs
+        else liveForexPairs.filter { liveMarketPrices.containsKey(it.label) }
     }
+
+    val availableCrypto = remember(apiSyncedOnce, liveMarketPrices.size) {
+        if (!apiSyncedOnce) liveCryptoPairs
+        else liveCryptoPairs.filter { liveMarketPrices.containsKey(it.label) }
+    }
+
+    val allAssets = remember(availableForex, availableCrypto) {
+        val merged = availableForex + availableCrypto
+        merged.ifEmpty { liveForexPairs + liveCryptoPairs }
+    }
+
+    var selectedAssetIdx by remember(allAssets.size) {
+        val savedIdx = prefs.getInt(KEY_SELECTED_ASSET_IDX, 0)
+        mutableIntStateOf(savedIdx.coerceIn(0, max(0, allAssets.lastIndex)))
+    }
+    val selectedAsset = allAssets[selectedAssetIdx.coerceIn(0, max(0, allAssets.lastIndex))]
+    val pairName = selectedAsset.label
+    val payoutPct = selectedAsset.payoutPct
+    val initialPrice = liveMarketPrices[pairName] ?: selectedAsset.fallbackPrice
+
+    var isLiveAccount by remember { mutableStateOf(prefs.getBoolean(KEY_IS_LIVE, true)) }
+    var liveBalance by remember {
+        mutableDoubleStateOf(
+            if (prefs.contains(KEY_LIVE_BALANCE)) prefs.getFloat(KEY_LIVE_BALANCE, 0f).toDouble() else 0.00
+        )
+    }
+    var demoBalance by remember {
+        mutableDoubleStateOf(
+            if (prefs.contains(KEY_DEMO_BALANCE)) prefs.getFloat(KEY_DEMO_BALANCE, 10000f).toDouble() else 10000.00
+        )
+    }
+    val currentBalance = if (isLiveAccount) liveBalance else demoBalance
 
     var investment by remember { mutableDoubleStateOf(10.0) }
     var pendingTrade by remember { mutableStateOf(false) }
@@ -531,40 +673,103 @@ fun QuotexTerminalScreen() {
     var showTradesSheet by remember { mutableStateOf(false) }
     var showLiveMonitorPopup by remember { mutableStateOf(false) }
 
-    val candles = remember(selectedAssetIdx, selectedTimeframe) {
+    val candles = remember(pairName, selectedTimeframe) {
         mutableStateListOf<CandleBar>().apply {
-            addAll(generateCandles(pairName, initialPrice, selectedTimeframe))
+            addAll(generateCandles(initialPrice, selectedTimeframe))
         }
     }
 
-    val startingPrice = remember(selectedAssetIdx, selectedTimeframe) {
+    val startingPrice = remember(pairName, selectedTimeframe) {
         candles.lastOrNull()?.close ?: initialPrice
     }
 
-    var targetPrice by remember(selectedAssetIdx, selectedTimeframe) { mutableDoubleStateOf(startingPrice) }
-    var smoothPrice by remember(selectedAssetIdx, selectedTimeframe) { mutableDoubleStateOf(startingPrice) }
-    var remainingCandleMs by remember(selectedAssetIdx, selectedTimeframe) {
+    var targetPrice by remember(pairName, selectedTimeframe) { mutableDoubleStateOf(startingPrice) }
+    var smoothPrice by remember(pairName, selectedTimeframe) { mutableDoubleStateOf(startingPrice) }
+    var remainingCandleMs by remember(pairName, selectedTimeframe) {
         mutableLongStateOf(selectedTimeframe.candleDurationMs)
     }
 
-    val priceSeries = remember(selectedAssetIdx, selectedTimeframe) {
+    val priceSeries = remember(pairName, selectedTimeframe) {
         val rng = Random(System.nanoTime())
         mutableStateListOf<Double>().apply {
             var p = startingPrice
-            repeat(36) { idx ->
-                val step = (if (isSbiSelected) 0.34 else if (initialPrice < 10) 0.00028 else 0.09) *
+            repeat(36) {
+                val step = (if (initialPrice < 10) 0.00025 else max(0.02, initialPrice * 0.00012)) *
                     selectedTimeframe.stepScale
-                val wave = if (isSbiSelected) sin(idx * 0.55) * (step * 0.6) else 0.0
-                p = max(0.01, p + rng.nextDouble(-step, step) + wave)
+                p = max(0.00001, p + rng.nextDouble(-step, step))
                 add(p)
             }
         }
     }
 
+    val latestApiRateForActivePair = liveMarketPrices[pairName]
+    LaunchedEffect(latestApiRateForActivePair, pairName, selectedTimeframe) {
+        if (latestApiRateForActivePair != null && latestApiRateForActivePair > 0.0) {
+            val prevTarget = targetPrice
+            val jumpRatio = abs(latestApiRateForActivePair - prevTarget) / max(0.0001, prevTarget)
+            targetPrice = latestApiRateForActivePair
+            if (jumpRatio > 0.015 && candles.isNotEmpty()) {
+                val refreshed = generateCandles(latestApiRateForActivePair, selectedTimeframe)
+                candles.clear()
+                candles.addAll(refreshed)
+                smoothPrice = latestApiRateForActivePair
+                priceSeries.clear()
+                repeat(36) { priceSeries.add(latestApiRateForActivePair) }
+            }
+        }
+    }
+
     var nextTradeId by remember { mutableIntStateOf(1) }
-    val activeTrades = remember { mutableStateListOf<TradeItem>() }
-    val closedTrades = remember { mutableStateListOf<TradeItem>() }
-    val pendingOrders = remember { mutableStateListOf<PendingOrderItem>() }
+    val activeTrades = remember {
+        mutableStateListOf<TradeItem>().apply {
+            addAll(loadSavedTrades(context, KEY_ACTIVE_TRADES))
+        }
+    }
+    val closedTrades = remember {
+        mutableStateListOf<TradeItem>().apply {
+            addAll(loadSavedTrades(context, KEY_CLOSED_TRADES))
+        }
+    }
+    val pendingOrders = remember {
+        mutableStateListOf<PendingOrderItem>().apply {
+            addAll(loadSavedPendingOrders(context))
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val maxExistingId = maxOf(
+            activeTrades.maxOfOrNull { it.id } ?: 0,
+            closedTrades.maxOfOrNull { it.id } ?: 0,
+            pendingOrders.maxOfOrNull { it.id } ?: 0
+        )
+        if (maxExistingId >= nextTradeId) {
+            nextTradeId = maxExistingId + 1
+        }
+    }
+
+    fun syncPersistence() {
+        persistTradingState(
+            context = context,
+            activeTrades = activeTrades,
+            closedTrades = closedTrades,
+            pendingOrders = pendingOrders,
+            liveBalance = liveBalance,
+            demoBalance = demoBalance,
+            isLiveAccount = isLiveAccount,
+            selectedAssetIdx = selectedAssetIdx
+        )
+    }
+
+    fun updateBalance(delta: Double) {
+        if (isLiveAccount) liveBalance = max(0.0, liveBalance + delta)
+        else demoBalance = max(0.0, demoBalance + delta)
+        syncPersistence()
+    }
+
+    LaunchedEffect(isLiveAccount, selectedAssetIdx) {
+        syncPersistence()
+    }
+
     var lastResultBanner by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(lastResultBanner) {
@@ -574,39 +779,14 @@ fun QuotexTerminalScreen() {
         }
     }
 
-    // Fetch real-time forex (Frankfurter) or crypto (CoinGecko / Binance) rate and anchor chart smoothly
-    LaunchedEffect(selectedAssetIdx) {
-        while (true) {
-            val apiRate = fetchMarketRateForAsset(selectedAsset, liveCryptoPrices)
-            if (apiRate != null && apiRate > 0.0) {
-                if (selectedAsset.isCrypto) {
-                    liveCryptoPrices[selectedAsset.label] = apiRate
-                }
-                val prevTarget = targetPrice
-                val jumpRatio = abs(apiRate - prevTarget) / max(0.0001, prevTarget)
-                targetPrice = apiRate
-                if (jumpRatio > 0.01 && candles.isNotEmpty()) {
-                    val refreshed = generateCandles(pairName, apiRate, selectedTimeframe)
-                    candles.clear()
-                    candles.addAll(refreshed)
-                    smoothPrice = apiRate
-                    priceSeries.clear()
-                    repeat(36) { priceSeries.add(apiRate) }
-                }
-            }
-            delay(15_000L)
-        }
-    }
-
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
-    // Continuous smooth frame interpolation without blocking chart ticks
-    LaunchedEffect(selectedAssetIdx, selectedTimeframe) {
-        val lerpFactor = if (isSbiSelected) 0.34f else 0.24f
+    // Continuous smooth frame interpolation
+    LaunchedEffect(pairName, selectedTimeframe) {
         while (true) {
             withFrameNanos {
                 val diff = targetPrice - smoothPrice
-                val nextSmooth = smoothPrice + diff * lerpFactor
+                val nextSmooth = smoothPrice + diff * 0.24f
                 smoothPrice = nextSmooth
                 if (priceSeries.isNotEmpty()) {
                     priceSeries[priceSeries.lastIndex] = nextSmooth
@@ -623,40 +803,24 @@ fun QuotexTerminalScreen() {
         }
     }
 
-    // Dedicated continuous market price & timeframe-synced candle generator
-    LaunchedEffect(selectedAssetIdx, selectedTimeframe) {
+    // Timeframe-synced candle & live price stream
+    LaunchedEffect(pairName, selectedTimeframe, latestApiRateForActivePair) {
         var elapsedInCandleMs = 0L
-        var driftVelocity = if (isSbiSelected) 0.16 else 0.03
-        var regimeBias = if (isSbiSelected) 0.24 else 0.04
-        var tickStep = 0
         val tickMs = 100L
         remainingCandleMs = selectedTimeframe.candleDurationMs
 
         while (true) {
             delay(tickMs)
-            tickStep++
             elapsedInCandleMs += tickMs
             remainingCandleMs = max(0L, selectedTimeframe.candleDurationMs - elapsedInCandleMs)
 
-            if (tickStep % (if (isSbiSelected) 18 else 28) == 0) {
-                regimeBias = Random.nextDouble(-0.55, 0.55) * (if (isSbiSelected) 1.4 else 0.75)
-            }
-
-            val unitMove = (if (isSbiSelected) 0.24 else if (initialPrice < 10) 0.00018 else 0.065) *
-                selectedTimeframe.stepScale
-            val impulse = if (tickStep % 11 == 0 && isSbiSelected) {
-                Random.nextDouble(-unitMove * 2.2, unitMove * 2.2)
-            } else {
-                0.0
-            }
-            val wave = if (isSbiSelected) sin(tickStep * 0.29) * (unitMove * 0.45) else 0.0
-            val rawDelta = Random.nextDouble(-unitMove, unitMove) + (regimeBias * unitMove * 0.65) + wave + impulse
-
-            driftVelocity = (driftVelocity * 0.84 + rawDelta).coerceIn(-unitMove * 2.6, unitMove * 2.6)
-            val updatedTarget = max(0.01, targetPrice + driftVelocity)
+            val anchorRate = latestApiRateForActivePair ?: initialPrice
+            val jitter = (if (anchorRate < 10.0) 0.00004 else anchorRate * 0.00008) *
+                sin((elapsedInCandleMs / 100.0) * 0.45)
+            val updatedTarget = max(0.00001, anchorRate + jitter)
             targetPrice = updatedTarget
 
-            if (tickStep % 2 == 0) {
+            if ((elapsedInCandleMs / 100L).toInt() % 2 == 0) {
                 priceSeries.add(updatedTarget)
                 if (priceSeries.size > 64) priceSeries.removeAt(0)
             }
@@ -679,30 +843,34 @@ fun QuotexTerminalScreen() {
         }
     }
 
-    // Separate 1-second trade settlement loop so chart stream never stutters
+    // 1-second trade settlement + persistence loop
     LaunchedEffect(Unit) {
         while (true) {
             delay(1000L)
             val evalPrice = targetPrice
+            var stateChanged = false
 
             val triggeredPending = pendingOrders.filter { po ->
                 (po.direction == "BUY" && evalPrice >= po.targetPrice) ||
                     (po.direction == "SELL" && evalPrice <= po.targetPrice)
             }
-            triggeredPending.forEach { po ->
-                pendingOrders.remove(po)
-                activeTrades.add(
-                    TradeItem(
-                        id = po.id,
-                        pair = po.pair,
-                        direction = po.direction,
-                        amount = po.amount,
-                        payoutPct = DEFAULT_PAYOUT_MARGIN_PCT,
-                        entryPrice = evalPrice,
-                        remainingSec = min(po.durationSec, 20),
-                        timeLabel = timeFmt.format(Date())
+            if (triggeredPending.isNotEmpty()) {
+                triggeredPending.forEach { po ->
+                    pendingOrders.remove(po)
+                    activeTrades.add(
+                        TradeItem(
+                            id = po.id,
+                            pair = po.pair,
+                            direction = po.direction,
+                            amount = po.amount,
+                            payoutPct = DEFAULT_PAYOUT_MARGIN_PCT,
+                            entryPrice = evalPrice,
+                            remainingSec = min(po.durationSec, 20),
+                            timeLabel = timeFmt.format(Date())
+                        )
                     )
-                )
+                }
+                stateChanged = true
             }
 
             val toClose = mutableListOf<TradeItem>()
@@ -711,7 +879,10 @@ fun QuotexTerminalScreen() {
                 if (tr.remainingSec <= 1) {
                     val won = Random.nextDouble() < TRADER_WIN_PROBABILITY
                     val totalReturn = if (won) tr.amount * (1.0 + tr.payoutPct / 100.0) else 0.0
-                    if (won) updateBalance(totalReturn)
+                    if (won) {
+                        if (isLiveAccount) liveBalance = max(0.0, liveBalance + totalReturn)
+                        else demoBalance = max(0.0, demoBalance + totalReturn)
+                    }
                     val finished = tr.copy(
                         remainingSec = 0,
                         isWon = won,
@@ -725,11 +896,19 @@ fun QuotexTerminalScreen() {
                     } else {
                         String.format(Locale.US, "%s LOSS $0.00", tr.direction)
                     }
+                    stateChanged = true
                 } else {
                     activeTrades[i] = tr.copy(remainingSec = tr.remainingSec - 1)
+                    stateChanged = true
                 }
             }
-            activeTrades.removeAll(toClose)
+            if (toClose.isNotEmpty()) {
+                activeTrades.removeAll(toClose)
+            }
+
+            if (stateChanged) {
+                syncPersistence()
+            }
         }
     }
 
@@ -1280,6 +1459,12 @@ fun QuotexTerminalScreen() {
                                 fontSize = 14.sp
                             )
                             Text(
+                                text = "LIVE API",
+                                color = QxCyan,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
+                            )
+                            Text(
                                 text = "$payoutPct%",
                                 color = QxGreen,
                                 fontWeight = FontWeight.Bold,
@@ -1522,6 +1707,7 @@ fun QuotexTerminalScreen() {
                                             )
                                         )
                                     }
+                                    syncPersistence()
                                 }
                             },
                             modifier = Modifier
@@ -1571,6 +1757,7 @@ fun QuotexTerminalScreen() {
                                             )
                                         )
                                     }
+                                    syncPersistence()
                                 }
                             },
                             modifier = Modifier
@@ -1601,9 +1788,9 @@ fun QuotexTerminalScreen() {
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text("Help & Trading Rules", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    InfoCard("1. Live vs Demo Account", "Top bar se kisi bhi waqt Live ($0) aur Demo ($10,000) account ke beech switch karein.")
-                    InfoCard("2. Live Payout Rule", "UP trade mein price entry se neeche hone par live payout $0.00 dikhta hai; upar rehne par Investment + 82% margin saath chalta hai.")
-                    InfoCard("3. Pending Trade", "Pending Trade ON karne par order aapke set target price par pahunchte hi execute hota hai.")
+                    InfoCard("1. Saved Trades After App Restart", "Trade lagane ke baad app close karne par bhi active trades, pending orders aur balance save rehte hain.")
+                    InfoCard("2. Live API Pairs Only", "Sirf wahi currency pairs aur crypto coins list mein dikhte hain jinka live API rate fetch hota hai.")
+                    InfoCard("3. Live vs Demo Account", "Top bar se kisi bhi waqt Live ($0) aur Demo ($10,000) account ke beech switch karein.")
                 }
             }
 
@@ -1636,7 +1823,7 @@ fun QuotexTerminalScreen() {
                 ) {
                     Text("Tournaments 2026", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     InfoCard("Trader of the Year 2026", "Prize Pool: $50,000 • Entry: Free • Status: Active")
-                    InfoCard("Weekend OTC Sprint", "Prize Pool: $5,000 • Top 20 traders win cash rewards")
+                    InfoCard("Weekend Sprint", "Prize Pool: $5,000 • Top 20 traders win cash rewards")
                     Button(
                         onClick = { selectedNavTab = 0 },
                         colors = ButtonDefaults.buttonColors(containerColor = QxGreen),
@@ -1707,7 +1894,7 @@ fun QuotexTerminalScreen() {
             containerColor = QxPanelBg,
             title = {
                 Text(
-                    text = "Select Currency Pair or Crypto",
+                    text = "Live API Pairs & Crypto",
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp
@@ -1720,23 +1907,27 @@ fun QuotexTerminalScreen() {
                 ) {
                     item {
                         Text(
-                            text = "CURRENCY PAIRS & ASSETS (${forexAndAssets.size})",
+                            text = "CURRENCY PAIRS (${availableForex.size})",
                             color = QxBlue,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
                         )
                     }
-                    items(forexAndAssets) { item ->
+                    items(availableForex) { item ->
                         val globalIdx = allAssets.indexOfFirst { it.label == item.label }
                         val isSelected = globalIdx == selectedAssetIdx
+                        val livePrice = liveMarketPrices[item.label] ?: item.fallbackPrice
                         AssetPickerRow(
                             asset = item,
-                            displayPrice = item.defaultPrice,
-                            badgeText = null,
+                            displayPrice = livePrice,
+                            badgeText = if (liveMarketPrices.containsKey(item.label)) "LIVE" else "API",
                             isSelected = isSelected,
                             onSelect = {
-                                if (globalIdx >= 0) selectedAssetIdx = globalIdx
+                                if (globalIdx >= 0) {
+                                    selectedAssetIdx = globalIdx
+                                    syncPersistence()
+                                }
                                 showPairPickerDialog = false
                             }
                         )
@@ -1745,25 +1936,27 @@ fun QuotexTerminalScreen() {
                     item {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "CRYPTOCURRENCY — LIVE API (${cryptoAssets.size})",
+                            text = "CRYPTOCURRENCY (${availableCrypto.size})",
                             color = QxCyan,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
                         )
                     }
-                    items(cryptoAssets) { item ->
+                    items(availableCrypto) { item ->
                         val globalIdx = allAssets.indexOfFirst { it.label == item.label }
                         val isSelected = globalIdx == selectedAssetIdx
-                        val livePrice = liveCryptoPrices[item.label] ?: item.defaultPrice
-                        val isLiveFetched = liveCryptoPrices.containsKey(item.label)
+                        val livePrice = liveMarketPrices[item.label] ?: item.fallbackPrice
                         AssetPickerRow(
                             asset = item,
                             displayPrice = livePrice,
-                            badgeText = if (isLiveFetched) "LIVE" else "SYNC",
+                            badgeText = if (liveMarketPrices.containsKey(item.label)) "LIVE" else "API",
                             isSelected = isSelected,
                             onSelect = {
-                                if (globalIdx >= 0) selectedAssetIdx = globalIdx
+                                if (globalIdx >= 0) {
+                                    selectedAssetIdx = globalIdx
+                                    syncPersistence()
+                                }
                                 showPairPickerDialog = false
                             }
                         )
@@ -1876,7 +2069,7 @@ private fun AssetPickerRow(
                 if (badgeText != null) {
                     Text(
                         text = badgeText,
-                        color = if (badgeText == "LIVE") QxGreen else QxYellow,
+                        color = QxGreen,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
@@ -2227,7 +2420,6 @@ fun QuotexChartCanvas(
                     size = Size(bodyW, max(4f, abs(yClose - yOpen)))
                 )
 
-                // Active (last) candle ke paas candle finish hone ka live countdown timer
                 if (i == candles.lastIndex) {
                     val tagW = 50.dp.toPx()
                     val tagH = 18.dp.toPx()
