@@ -100,12 +100,12 @@ enum class CandleTimeframe(
     val candleDurationMs: Long,
     val stepScale: Double
 ) {
-    S5("5s", 5_000L, 0.85),
-    S10("10s", 10_000L, 1.05),
-    S30("30s", 30_000L, 1.30),
-    M1("1m", 60_000L, 1.60),
-    M5("5m", 300_000L, 2.00),
-    H1("1h", 3_600_000L, 2.50)
+    S5("5s", 5_000L, 0.90),
+    S10("10s", 10_000L, 1.10),
+    S30("30s", 30_000L, 1.35),
+    M1("1m", 60_000L, 1.65),
+    M5("5m", 300_000L, 2.05),
+    H1("1h", 3_600_000L, 2.55)
 }
 
 enum class DrawingTool(val label: String, val icon: String) {
@@ -508,23 +508,21 @@ private fun generateCandles(
 ): List<CandleBar> {
     val rng = Random(System.nanoTime())
     val list = mutableListOf<CandleBar>()
-    val unitMove = (if (basePrice < 10.0) 0.00075 else max(0.08, basePrice * 0.00045)) *
+    val unitMove = (if (basePrice < 10.0) 0.00085 else max(0.10, basePrice * 0.0005)) *
         timeframe.stepScale
     var open = max(0.00001, basePrice + rng.nextDouble(-unitMove * 2.5, unitMove * 2.5))
     val now = System.currentTimeMillis()
     val count = 28
-    var wavePhase = rng.nextDouble(0.0, 6.28)
-    var momentum = rng.nextDouble(-1.0, 1.0)
+    var dir = if (rng.nextBoolean()) 1.0 else -1.0
 
     for (i in 0 until count) {
-        wavePhase += 0.55
         if (i % 3 == 0) {
-            momentum = (momentum * 0.4 + rng.nextDouble(-1.2, 1.2)).coerceIn(-1.5, 1.5)
+            dir = if (rng.nextDouble() < 0.65) dir else -dir
         }
-        val swing = sin(wavePhase) * unitMove * 0.75 + momentum * unitMove * 0.65 + rng.nextDouble(-unitMove * 0.9, unitMove * 0.9)
-        val close = max(0.00001, open + swing)
-        val high = max(open, close) + rng.nextDouble(0.15, 1.35) * unitMove
-        val low = max(0.00001, min(open, close) - rng.nextDouble(0.15, 1.35) * unitMove)
+        val bodyDelta = dir * rng.nextDouble(0.25, 1.45) * unitMove + rng.nextDouble(-0.4, 0.4) * unitMove
+        val close = max(0.00001, open + bodyDelta)
+        val high = max(open, close) + rng.nextDouble(0.12, 0.95) * unitMove
+        val low = max(0.00001, min(open, close) - rng.nextDouble(0.12, 0.95) * unitMove)
         val ts = now - (count - i) * timeframe.candleDurationMs
         list.add(CandleBar(open = open, high = high, low = low, close = close, timestampMs = ts))
         open = close
@@ -540,7 +538,6 @@ private fun formatPrice(value: Double, referencePrice: Double): String {
     }
 }
 
-// Decreases downward from full candle duration -> 00:00 as the candle progresses
 private fun formatCandleCountdown(remainingMs: Long): String {
     val safeRemainingMs = max(0L, remainingMs)
     val totalSec = if (safeRemainingMs == 0L) 0L else max(1L, (safeRemainingMs + 999L) / 1000L)
@@ -686,7 +683,6 @@ fun QuotexTerminalScreen() {
     var targetPrice by remember(pairName, selectedTimeframe) { mutableDoubleStateOf(startingPrice) }
     var smoothPrice by remember(pairName, selectedTimeframe) { mutableDoubleStateOf(startingPrice) }
 
-    // Decreasing countdown remaining time for the active candle (starts at full duration -> counts down to 0)
     var remainingCandleMs by remember(pairName, selectedTimeframe) {
         val dur = selectedTimeframe.candleDurationMs
         val now = System.currentTimeMillis()
@@ -787,12 +783,11 @@ fun QuotexTerminalScreen() {
 
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
-    // Continuous smooth frame interpolation
     LaunchedEffect(pairName, selectedTimeframe) {
         while (true) {
             withFrameNanos {
                 val diff = targetPrice - smoothPrice
-                val nextSmooth = smoothPrice + diff * 0.36f
+                val nextSmooth = smoothPrice + diff * 0.35f
                 smoothPrice = nextSmooth
                 if (priceSeries.isNotEmpty()) {
                     priceSeries[priceSeries.lastIndex] = nextSmooth
@@ -809,13 +804,13 @@ fun QuotexTerminalScreen() {
         }
     }
 
-    // Active candle timer counting down (full -> 0) + new candle roll on completion
     LaunchedEffect(pairName, selectedTimeframe) {
         val durationMs = selectedTimeframe.candleDurationMs
         val tickMs = 100L
         var tickIndex = 0
         var velocity = 0.0
-        var waveBias = Random.nextDouble(-0.8, 0.8)
+        var trendDir = if (Random.nextBoolean()) 1.0 else -1.0
+        var trendTicksLeft = Random.nextInt(12, 22)
         var currentSlotId = System.currentTimeMillis() / durationMs
 
         while (true) {
@@ -828,26 +823,25 @@ fun QuotexTerminalScreen() {
             remainingCandleMs = if (remInSlot <= 0L) durationMs else remInSlot
 
             val anchorRate = latestApiRateForActivePair ?: initialPrice
-            val maxBand = max(0.0025, anchorRate * 0.0032)
+            val maxBand = max(0.004, anchorRate * 0.0055)
 
-            if (tickIndex % 16 == 0) {
-                waveBias = (waveBias * 0.35 + Random.nextDouble(-1.25, 1.25)).coerceIn(-1.6, 1.6)
+            trendTicksLeft--
+            if (trendTicksLeft <= 0) {
+                trendDir = if (Random.nextDouble() < 0.62) trendDir else -trendDir
+                trendTicksLeft = Random.nextInt(12, 22)
             }
 
-            val unitStep = (if (anchorRate < 10.0) 0.00024 else max(0.035, anchorRate * 0.00018)) *
+            val unitStep = (if (anchorRate < 10.0) 0.00028 else max(0.045, anchorRate * 0.00022)) *
                 selectedTimeframe.stepScale
-            val impulse = if (tickIndex % 9 == 0) {
-                Random.nextDouble(-unitStep * 2.4, unitStep * 2.4)
-            } else {
-                0.0
-            }
-            val harmonic = sin(tickIndex * 0.34) * unitStep * 0.85
-            val meanRevert = (anchorRate - targetPrice) * 0.045
+            val pullbackWave = sin(tickIndex * 0.22) * unitStep * 0.45
+            val softAnchorPull = (anchorRate - targetPrice) * 0.012
 
-            val rawStep = Random.nextDouble(-unitStep * 1.15, unitStep * 1.15) +
-                (waveBias * unitStep * 0.55) + harmonic + impulse + meanRevert
+            val rawStep = (trendDir * unitStep * 0.72) +
+                Random.nextDouble(-unitStep * 0.85, unitStep * 0.85) +
+                pullbackWave +
+                softAnchorPull
 
-            velocity = (velocity * 0.78 + rawStep).coerceIn(-unitStep * 3.0, unitStep * 3.0)
+            velocity = (velocity * 0.76 + rawStep).coerceIn(-unitStep * 2.8, unitStep * 2.8)
             val updatedTarget = max(
                 0.00001,
                 (targetPrice + velocity).coerceIn(anchorRate - maxBand, anchorRate + maxBand)
@@ -859,7 +853,6 @@ fun QuotexTerminalScreen() {
                 if (priceSeries.size > 64) priceSeries.removeAt(0)
             }
 
-            // When a candle slot finishes (countdown reaches 0), open the next candle and reset countdown
             if (slotId != currentSlotId && candles.isNotEmpty()) {
                 currentSlotId = slotId
                 remainingCandleMs = durationMs
@@ -877,7 +870,6 @@ fun QuotexTerminalScreen() {
         }
     }
 
-    // 1-second trade settlement + persistence loop
     LaunchedEffect(Unit) {
         while (true) {
             delay(1000L)
@@ -958,7 +950,6 @@ fun QuotexTerminalScreen() {
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Top Header Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1061,7 +1052,6 @@ fun QuotexTerminalScreen() {
                         initialPrice = initialPrice
                     )
 
-                    // Top-left 3 Corner Buttons (Chart Mode/Ind, Drawing, Chart Timing) with vertical dropdown below
                     Column(
                         modifier = Modifier
                             .align(Alignment.TopStart)
@@ -1110,7 +1100,6 @@ fun QuotexTerminalScreen() {
                             )
                         }
 
-                        // 1. Chart Mode (Candle / Line / Area) & Indicators Vertical List
                         AnimatedVisibility(
                             visible = activeDropdown == CornerDropdown.INDICATORS,
                             enter = fadeIn() + expandVertically(),
@@ -1158,7 +1147,6 @@ fun QuotexTerminalScreen() {
                             }
                         }
 
-                        // 2. Drawing Tools Vertical List
                         AnimatedVisibility(
                             visible = activeDropdown == CornerDropdown.DRAWING,
                             enter = fadeIn() + expandVertically(),
@@ -1188,7 +1176,6 @@ fun QuotexTerminalScreen() {
                             }
                         }
 
-                        // 3. Chart Timing Vertical List (5s, 10s, 30s, 1m, 5m, 1h)
                         AnimatedVisibility(
                             visible = activeDropdown == CornerDropdown.TIMING,
                             enter = fadeIn() + expandVertically(),
@@ -1219,7 +1206,6 @@ fun QuotexTerminalScreen() {
                         }
                     }
 
-                    // Small Live Payout + Timer Monitor Chip ($0.00 when losing, Investment + 82% when winning)
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -1351,7 +1337,6 @@ fun QuotexTerminalScreen() {
                         }
                     }
 
-                    // Left Floating Action Icons
                     Column(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
@@ -1462,7 +1447,6 @@ fun QuotexTerminalScreen() {
                     }
                 }
 
-                // Bottom Order Controls Panel
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1881,7 +1865,6 @@ fun QuotexTerminalScreen() {
             }
         }
 
-        // Bottom Navigation Bar (5 icons)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2354,14 +2337,16 @@ fun QuotexChartCanvas(
     } else {
         series.maxOrNull() ?: 1.0
     }
+    val baseSpan = max(0.00001, rawMax - rawMin)
+    val pad = baseSpan * 0.14
 
     val animatedMin by animateFloatAsState(
-        targetValue = rawMin.toFloat(),
+        targetValue = max(0.00001, rawMin - pad).toFloat(),
         animationSpec = tween(durationMillis = 160),
         label = "chartMinScale"
     )
     val animatedMax by animateFloatAsState(
-        targetValue = rawMax.toFloat(),
+        targetValue = (rawMax + pad).toFloat(),
         animationSpec = tween(durationMillis = 160),
         label = "chartMaxScale"
     )
@@ -2427,19 +2412,30 @@ fun QuotexChartCanvas(
             )
         }
 
-        val startX = chartW * 0.54f
-        val endX = chartW * 0.80f
         val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 10f), 0f)
-        drawLine(Color.White.copy(alpha = 0.45f), Offset(startX, 0f), Offset(startX, mainChartH), 1.5f, pathEffect = dash)
-        drawLine(Color.White.copy(alpha = 0.25f), Offset(endX, 0f), Offset(endX, mainChartH), 1.5f, pathEffect = dash)
 
-        val count = if (chartMode == ChartMode.CANDLE && candles.isNotEmpty()) candles.size else series.size
-        val stepX = chartW / max(1, count - 1)
+        val fixedSlotW = 24.dp.toPx()
+        val rightMarginForBadge = 68.dp.toPx()
+        val usablePlotW = max(1f, chartW - rightMarginForBadge)
 
         if (chartMode == ChartMode.CANDLE && candles.isNotEmpty()) {
-            val bodyW = max(7f, min(22f, (chartW / candles.size) * 0.62f))
+            val totalSpanW = (candles.size - 1) * fixedSlotW
+            val scrollX = max(0f, totalSpanW - usablePlotW)
+            val bodyW = max(8f, fixedSlotW * 0.58f)
+
+            val latestCandleX = ((candles.size - 1) * fixedSlotW - scrollX).coerceIn(0f, chartW - rightMarginForBadge)
+            drawLine(
+                Color.White.copy(alpha = 0.25f),
+                Offset(latestCandleX, 0f),
+                Offset(latestCandleX, mainChartH),
+                1.5f,
+                pathEffect = dash
+            )
+
             candles.forEachIndexed { i, bar ->
-                val cx = i * stepX
+                val cx = (i * fixedSlotW) - scrollX
+                if (cx < -bodyW || cx > chartW + bodyW) return@forEachIndexed
+
                 val yHigh = toY(bar.high)
                 val yLow = toY(bar.low)
                 val yOpen = toY(bar.open)
@@ -2476,9 +2472,11 @@ fun QuotexChartCanvas(
                 }
             }
         } else {
+            val totalSpanW = (series.size - 1) * fixedSlotW
+            val scrollX = max(0f, totalSpanW - usablePlotW)
             val linePath = Path()
             val fillPath = Path()
-            val points = series.mapIndexed { i, p -> Offset(i * stepX, toY(p)) }
+            val points = series.mapIndexed { i, p -> Offset((i * fixedSlotW) - scrollX, toY(p)) }
 
             if (points.isNotEmpty()) {
                 linePath.moveTo(points.first().x, points.first().y)
@@ -2510,6 +2508,10 @@ fun QuotexChartCanvas(
             drawPath(linePath, QxBlue, style = Stroke(width = 3f, cap = StrokeCap.Round))
         }
 
+        val totalItems = if (chartMode == ChartMode.CANDLE && candles.isNotEmpty()) candles.size else series.size
+        val scrollX = max(0f, ((totalItems - 1) * fixedSlotW) - usablePlotW)
+        fun itemX(idx: Int): Float = (idx * fixedSlotW) - scrollX
+
         when (activeDrawingTool) {
             DrawingTool.TRENDLINE -> {
                 val pStart = series.firstOrNull() ?: currentPrice
@@ -2538,7 +2540,7 @@ fun QuotexChartCanvas(
             val teethPath = Path()
             val lipsPath = Path()
             series.forEachIndexed { i, _ ->
-                val x = i * stepX
+                val x = itemX(i)
                 val jawAvg = series.subList(max(0, i - 6), i + 1).average()
                 val teethAvg = series.subList(max(0, i - 3), i + 1).average()
                 val lipsAvg = series.subList(max(0, i - 1), i + 1).average()
@@ -2565,12 +2567,13 @@ fun QuotexChartCanvas(
             drawLine(QxYellow, Offset(0f, py), Offset(chartW, py), 1.5f, pathEffect = dash)
         }
 
+        val anchorBadgeX = chartW * 0.56f
         activeTrades.forEachIndexed { idx, tr ->
             val ey = toY(tr.entryPrice)
             val tradeColor = if (tr.direction == "BUY") QxGreen else QxRed
             drawLine(tradeColor, Offset(0f, ey), Offset(chartW, ey), 2f)
 
-            val pillX = (startX - 38.dp.toPx()) + (idx * 6.dp.toPx())
+            val pillX = (anchorBadgeX - 38.dp.toPx()) + (idx * 6.dp.toPx())
             val pillY = ey - 11.dp.toPx()
             drawRoundRect(
                 color = tradeColor,
@@ -2610,7 +2613,7 @@ fun QuotexChartCanvas(
 
             val rsiPath = Path()
             series.forEachIndexed { i, _ ->
-                val x = i * stepX
+                val x = itemX(i)
                 val startIdx = max(1, i - 6)
                 var gain = 0.0
                 var loss = 0.0
